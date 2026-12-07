@@ -362,6 +362,30 @@ func main() {
 		_ = conn.WriteFrame(ws.OpText, welcome)
 		log.Printf("[KeyWake] ● Pad 握手成功并接入本次演讲 [%s]: %s", sessionID, r.RemoteAddr)
 
+		// 下行主动保活回执：每 2 秒主动向 Pad 推送电脑实收 FPS 与大屏状态（下行零拥堵，彻底避免公网上行繁忙时误报电脑无响应）
+		padDone := make(chan struct{})
+		defer close(padDone)
+		go func() {
+			tk := time.NewTicker(2 * time.Second)
+			defer tk.Stop()
+			for {
+				select {
+				case <-padDone:
+					return
+				case <-tk.C:
+					hb, _ := json.Marshal(map[string]any{
+						"type":       "pong",
+						"session_id": sessionID,
+						"viewers":    hub.viewerCount(),
+						"rx_fps":     hub.lastFps.Load(),
+					})
+					if err := conn.WriteFrame(ws.OpText, hb); err != nil {
+						return
+					}
+				}
+			}
+		}()
+
 		for {
 			op, payload, err := conn.ReadMessage()
 			if err != nil {
@@ -476,7 +500,7 @@ func main() {
 func printBanner(cfg *identity.KeyConfig, keyPath string, created bool, localURL string) {
 	ips := discovery.LocalIPv4List()
 	fmt.Println("============================================================")
-	fmt.Println("  ● KEYWAKE v0.7 — Pad 遥控全屏 · 3K 无撕裂 60FPS 跨网投屏")
+	fmt.Println("  ● KEYWAKE v0.8 — 绕 VPN 直连 · 3K 无撕裂 · Pad 全遥控")
 	fmt.Println("============================================================")
 	fmt.Printf("  钥匙 ID  : %s  (等待 %s 自动认主...)\n", cfg.KeyID, cfg.PadName)
 	fmt.Printf("  钥匙文件 : %s%s\n", keyPath, map[bool]string{true: " [已新铸造]", false: ""}[created])

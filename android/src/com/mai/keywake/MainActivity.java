@@ -105,7 +105,7 @@ public class MainActivity extends Activity {
         topBar.addView(redDot, dotLp);
 
         TextView title = new TextView(this);
-        title.setText("KEYWAKE  v0.7");
+        title.setText("KEYWAKE  v0.8");
         title.setTextColor(0xFFF2F2F5);
         title.setTextSize(22f);
         title.setLetterSpacing(0.14f);
@@ -399,7 +399,9 @@ public class MainActivity extends Activity {
                 KeyIdentity id = KeyIdentity.load(this);
                 String targetUrl = baseUrl + "/api/fs/upload?open=1&filename="
                         + Uri.encode(fileName) + "&token=" + Uri.encode(id.sessionToken());
-                HttpURLConnection conn = (HttpURLConnection) new URL(targetUrl).openConnection();
+                HttpURLConnection conn = targetUrl.startsWith("https://")
+                        ? (HttpURLConnection) new URL(targetUrl).openConnection()
+                        : NetworkHelper.openLanHttp(this, targetUrl);
                 conn.setRequestMethod("POST");
                 conn.setDoOutput(true);
                 conn.setChunkedStreamingMode(65536);

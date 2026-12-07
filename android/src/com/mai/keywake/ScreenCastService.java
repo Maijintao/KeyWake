@@ -137,7 +137,7 @@ public class ScreenCastService extends Service {
             for (String ip : lanIps) {
                 new Thread(() -> {
                     try {
-                        RouteProbeResult r = probeOneHttp("http://" + ip + ":" + port, ip, port, "", false, token, 1800);
+                        RouteProbeResult r = probeOneHttp(ctx, "http://" + ip + ":" + port, ip, port, "", false, token, 1800);
                         if (r.ok && winner.compareAndSet(null, r)) {
                             doneAny.countDown();
                         }
@@ -160,7 +160,7 @@ public class ScreenCastService extends Service {
         }
 
         if (!res.tunnelUrl.isEmpty()) {
-            RouteProbeResult tun = probeOneHttp(res.tunnelUrl, "", 443, res.tunnelUrl, true, token, 5500);
+            RouteProbeResult tun = probeOneHttp(ctx, res.tunnelUrl, "", 443, res.tunnelUrl, true, token, 5500);
             if (tun.ok) {
                 return tun;
             }
@@ -172,7 +172,7 @@ public class ScreenCastService extends Service {
     }
 
     private static RouteProbeResult probeOneHttp(
-            String baseUrl, String ip, int port, String tunUrl, boolean viaTunnel, String token, int timeoutMs) {
+            Context ctx, String baseUrl, String ip, int port, String tunUrl, boolean viaTunnel, String token, int timeoutMs) {
         RouteProbeResult r = new RouteProbeResult();
         r.viaTunnel = viaTunnel;
         r.bestIp = ip;
@@ -182,10 +182,12 @@ public class ScreenCastService extends Service {
         long t0 = System.currentTimeMillis();
         try {
             String url = baseUrl + "/api/info?token=" + Uri.encode(token);
-            conn = (HttpURLConnection) new URL(url).openConnection();
+            conn = viaTunnel
+                    ? (HttpURLConnection) new URL(url).openConnection()
+                    : NetworkHelper.openLanHttp(ctx, url);
             conn.setConnectTimeout(timeoutMs);
             conn.setReadTimeout(timeoutMs);
-            conn.setRequestProperty("User-Agent", "KeyWake/0.7");
+            conn.setRequestProperty("User-Agent", "KeyWake/0.8");
             int code = conn.getResponseCode();
             if (code == 200) {
                 StringBuilder sb = new StringBuilder();
@@ -221,15 +223,21 @@ public class ScreenCastService extends Service {
         return list;
     }
 
+    private volatile long lastConnectAttemptAt = 0L;
+
     private final BeaconListener.Callback beaconCallback = host -> {
-        if (!sRunning || mediaProjection == null) return;
+        if (!sRunning || mediaProjection == null || connecting) return;
         WsClient c = wsClient;
-        boolean needConnect = (c == null || !c.isConnected() || !sHandshakeOk);
+        boolean alreadyLiveSameSession = (c != null && c.isConnected() && sHandshakeOk
+                && !host.sessionId.isEmpty() && host.sessionId.equals(sConnectedSessionId));
+        if (alreadyLiveSameSession) return;
+
         boolean newerSession = !host.sessionId.isEmpty()
                 && !host.sessionId.equals(sConnectedSessionId)
                 && !host.sessionId.equals(targetSessionId);
-        boolean tunnelUpdated = needConnect && !host.tunnelUrl.isEmpty() && !host.tunnelUrl.equals(targetTunnel);
-        if ((needConnect || newerSession || tunnelUpdated) && !connecting) {
+        long now = System.currentTimeMillis();
+        boolean needReconnect = (c == null || !c.isConnected() || !sHandshakeOk) && (now - lastConnectAttemptAt > 6500L);
+        if (newerSession || needReconnect) {
             connectToHost(host.ipsCsv, host.port, host.tunnelUrl, host.host, host.sessionId, false);
         }
     };
@@ -402,6 +410,7 @@ public class ScreenCastService extends Service {
             String ipsCsv, int port, String tunnelUrl, String hostName, String sessionId, boolean forceTunnel) {
         if (connecting) return;
         connecting = true;
+        lastConnectAttemptAt = System.currentTimeMillis();
         targetIpsCsv = ipsCsv == null ? "" : ipsCsv.trim();
         List<String> ipList = parseIps(targetIpsCsv);
         targetIp = ipList.isEmpty() ? "" : ipList.get(0);
@@ -479,12 +488,13 @@ public class ScreenCastService extends Service {
                 WsClient client = null;
                 boolean usedTunnel = false;
 
-                // 阶段 1：并发竞速全部候选内网 IP（给足 1800ms 超时，绝不把可直连的内网误踢进跨国公网反代！）
+                // 阶段 1：绕开 VPN (tun0) 直走物理 Wi-Fi (wlan0)，并发竞速全部候选内网 IP（给足 1800ms 超时）
+                javax.net.SocketFactory lanSf = NetworkHelper.getLanSocketFactory(this);
                 if (!forceTunnel && !ipList.isEmpty()) {
-                    updateState("正在并发直连 " + targetHost + " (" + targetIpsCsv + ")...", "", targetPort, targetHost, "");
+                    updateState("正在绕过 VPN 直连 " + targetHost + " (" + targetIpsCsv + ")...", "", targetPort, targetHost, "");
                     if (ipList.size() == 1) {
                         try {
-                            WsClient lanClient = new WsClient(ipList.get(0), targetPort, path, false, wsListener);
+                            WsClient lanClient = new WsClient(ipList.get(0), targetPort, path, false, lanSf, wsListener);
                             lanClient.connect(1800);
                             client = lanClient;
                             targetIp = ipList.get(0);
@@ -497,7 +507,7 @@ public class ScreenCastService extends Service {
                         CountDownLatch allLatch = new CountDownLatch(ipList.size());
                         for (String candIp : ipList) {
                             new Thread(() -> {
-                                WsClient c = new WsClient(candIp, targetPort, path, false, wsListener);
+                                WsClient c = new WsClient(candIp, targetPort, path, false, lanSf, wsListener);
                                 try {
                                     c.connect(1800);
                                     if (winClient.compareAndSet(null, c)) {
@@ -601,7 +611,8 @@ public class ScreenCastService extends Service {
                     continue;
                 }
                 long now = System.currentTimeMillis();
-                if (lastPongAt > 0 && now - lastPongAt > 5000L) {
+                long timeoutMs = sViaTunnel ? 14000L : 5000L;
+                if (lastPongAt > 0 && now - lastPongAt > timeoutMs) {
                     c.close("heartbeat timeout");
                     wsClient = null;
                     sHandshakeOk = false;
@@ -669,10 +680,10 @@ public class ScreenCastService extends Service {
             int bitrate;
             int fps;
             if (sViaTunnel) {
-                // 真正走公网反代时，严格控制在公网吞吐甜点区（1280P / 2.2Mbps / 30FPS），绝不堵死成 PPT！
+                // 真正走跨国公网反代时，严格控制在 1.5Mbps 24FPS 稳定甜点，绝不堵死 TCP 队列导致心跳超时！
                 maxEdge = 1280;
-                bitrate = 2_200_000;
-                fps = 30;
+                bitrate = 1_500_000;
+                fps = 24;
             } else if (sQualityTier == QUALITY_3K) {
                 // 原生 3K 黄金码率（18Mbps）：保持原生像素锐利度同时大幅降低 MacBook Air 解码瞬时负载
                 maxEdge = 2560;
@@ -862,7 +873,7 @@ public class ScreenCastService extends Service {
         PendingIntent pi = PendingIntent.getActivity(this, 1, openIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification notif = new Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("KeyWake v0.7 · 跨网硬件投屏")
+                .setContentTitle("KeyWake v0.8 · 跨网硬件投屏")
                 .setContentText(text)
                 .setSmallIcon(android.R.drawable.ic_menu_share)
                 .setContentIntent(pi)

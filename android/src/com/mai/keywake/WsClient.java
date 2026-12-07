@@ -11,6 +11,7 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import javax.net.SocketFactory;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
 
@@ -30,6 +31,7 @@ public final class WsClient {
     private final int port;
     private final String path;
     private final boolean useTls;
+    private final SocketFactory socketFactory;
     private final Listener listener;
     private final SecureRandom rng = new SecureRandom();
     private final Object writeLock = new Object();
@@ -40,10 +42,15 @@ public final class WsClient {
     private volatile boolean connected;
 
     public WsClient(String host, int port, String path, boolean useTls, Listener listener) {
+        this(host, port, path, useTls, null, listener);
+    }
+
+    public WsClient(String host, int port, String path, boolean useTls, SocketFactory sf, Listener listener) {
         this.host = host;
         this.port = port;
         this.path = path;
         this.useTls = useTls;
+        this.socketFactory = sf;
         this.listener = listener;
     }
 
@@ -51,7 +58,8 @@ public final class WsClient {
         if (useTls) {
             Socket plain = new Socket();
             plain.setTcpNoDelay(true);
-            plain.setSendBufferSize(512 * 1024);
+            // 跨网公网反代使用 64KB 小缓冲，防止数百 KB 视频积压把心跳堵死
+            plain.setSendBufferSize(64 * 1024);
             plain.connect(new InetSocketAddress(host, port), timeoutMs);
             SSLSocketFactory sf = (SSLSocketFactory) SSLSocketFactory.getDefault();
             SSLSocket ssl = (SSLSocket) sf.createSocket(plain, host, port, true);
@@ -59,7 +67,7 @@ public final class WsClient {
             ssl.startHandshake();
             socket = ssl;
         } else {
-            socket = new Socket();
+            socket = (socketFactory != null) ? socketFactory.createSocket() : new Socket();
             socket.setTcpNoDelay(true);
             socket.setSendBufferSize(512 * 1024);
             socket.setReceiveBufferSize(64 * 1024);
