@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- KeyWake 工业几何前景：正红机械钥匙环 + 纯白斜向金属齿 + 右上无线唤醒脉冲弧 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 居中偏左下的纯白斜向精密钥匙杆与双钥匙齿 -->
+    <path
+        android:fillColor="#F4F4F7"
+        android:pathData="M53.5,57.5 L73.5,77.5 C75.1,79.1 75.1,81.7 73.5,83.3 L72.3,84.5 C70.7,86.1 68.1,86.1 66.5,84.5 L46.5,64.5 Z" />
+    <!-- 钥匙第一齿 -->
+    <path
+        android:fillColor="#F4F4F7"
+        android:pathData="M67.2,71.2 L74.0,64.4 C75.3,63.1 77.4,63.1 78.7,64.4 L79.3,65.0 C80.6,66.3 80.6,68.4 79.3,69.7 L72.5,76.5 Z" />
+    <!-- 钥匙第二短齿 -->
+    <path
+        android:fillColor="#D4D6DE"
+        android:pathData="M59.8,63.8 L64.8,58.8 C66.1,57.5 68.2,57.5 69.5,58.8 L70.1,59.4 C71.4,60.7 71.4,62.8 70.1,64.1 L65.1,69.1 Z" />
+
+    <!-- 正红工业钥匙柄主圆环（Nothing 正红 #F21E18） -->
+    <path
+        android:fillColor="#F21E18"
+        android:pathData="M43,43m-16.5,0a16.5,16.5 0,1 1,33 0a16.5,16.5 0,1 1,-33 0" />
+    <!-- 内部炭黑钥匙孔 -->
+    <path
+        android:fillColor="#111216"
+        android:pathData="M43,43m-7.2,0a7.2,7.2 0,1 1,14.4 0a7.2,7.2 0,1 1,-14.4 0" />
+    <!-- 孔芯极细白光点 -->
+    <path
+        android:fillColor="#F4F4F7"
+        android:pathData="M43,43m-2.4,0a2.4,2.4 0,1 1,4.8 0a2.4,2.4 0,1 1,-4.8 0" />
+
+    <!-- 右上角两道无线唤醒脉冲弧 -->
+    <path
+        android:pathData="M61,32 A18,18 0 0,1 76,47"
+        android:strokeColor="#F4F4F7"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M65,24 A26,26 0 0,1 84,43"
+        android:strokeColor="#F21E18"
+        android:strokeWidth="3.0"
+        android:strokeLineCap="round" />
+</vector>
