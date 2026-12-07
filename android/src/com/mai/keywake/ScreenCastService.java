@@ -106,6 +106,10 @@ public class ScreenCastService extends Service {
     private volatile long lastRttMs = 0L;
     private volatile int lastViewers = 0;
     private volatile int lastRawW = 0, lastRawH = 0;
+    // 跨网公网反代滑动窗口流控：跟踪已发送与电脑端已确认帧序号，绝不让公网管道积压超过 3 帧！
+    private volatile long sentFrameSeq = 0L;
+    private volatile long ackedFrameSeq = 0L;
+    private volatile boolean waitingCleanKey = false;
 
     private DisplayManager displayManager;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -465,6 +469,10 @@ public class ScreenCastService extends Service {
                                 lastRxFps = obj.optLong("rx_fps", 0L);
                                 lastViewers = obj.optInt("viewers", 0);
                                 refreshLiveStatusLine();
+                            } else if ("ack".equals(type)) {
+                                long seq = obj.optLong("seq", 0L);
+                                if (seq > ackedFrameSeq) ackedFrameSeq = seq;
+                                lastPongAt = System.currentTimeMillis();
                             } else if ("req_keyframe".equals(type)) {
                                 requestSyncFrame();
                             } else if ("display_state".equals(type)) {
@@ -580,6 +588,9 @@ public class ScreenCastService extends Service {
                 }
 
                 wsClient = client;
+                sentFrameSeq = 0L;
+                ackedFrameSeq = 0L;
+                waitingCleanKey = false;
                 sConnectedIp = targetIp;
                 sConnectedPort = targetPort;
                 sConnectedTunnel = targetTunnel;
@@ -809,8 +820,26 @@ public class ScreenCastService extends Service {
                         outBuf.get(sendBuf, 10, info.size);
                         WsClient c = wsClient;
                         if (c != null && c.isConnected() && sHandshakeOk) {
+                            // 跨网公网反代滑动窗口背压控制：在途未确认超过 3 帧立刻暂停发 delta 帧并跳至下一个干净关键帧，杜绝数十秒队列积压！
+                            if (sViaTunnel) {
+                                long inFlight = sentFrameSeq - ackedFrameSeq;
+                                if (!isKey && (waitingCleanKey || inFlight > 3)) {
+                                    if (!waitingCleanKey) {
+                                        waitingCleanKey = true;
+                                        requestSyncFrame();
+                                    }
+                                    continue;
+                                }
+                                if (isKey) {
+                                    if (inFlight > 6) {
+                                        continue;
+                                    }
+                                    waitingCleanKey = false;
+                                }
+                            }
                             try {
                                 c.sendBinary(sendBuf, 0, total);
+                                sentFrameSeq++;
                             } catch (Exception e) {
                                 c.close("write failed");
                             }

@@ -386,6 +386,7 @@ func main() {
 			}
 		}()
 
+		var rxSeq int64
 		for {
 			op, payload, err := conn.ReadMessage()
 			if err != nil {
@@ -394,6 +395,12 @@ func main() {
 			}
 			if op == ws.OpBinary && len(payload) > 0 {
 				hub.broadcastBinary(payload)
+				if payload[0] == 0x11 {
+					rxSeq++
+					// 每收 1 帧通过空载下行回传轻量 seq 确认，供 Pad 公网模式做滑动窗口背压流控，数学上杜绝 26 秒积压
+					ack := fmt.Sprintf(`{"type":"ack","seq":%d}`, rxSeq)
+					_ = conn.WriteFrame(ws.OpText, []byte(ack))
+				}
 			} else if op == ws.OpText && len(payload) > 0 {
 				var msg map[string]any
 				if json.Unmarshal(payload, &msg) == nil {

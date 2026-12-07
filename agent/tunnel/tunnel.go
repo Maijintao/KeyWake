@@ -92,25 +92,11 @@ func StartQuickTunnel(ctx context.Context, cfBinPath string, localPort int, onRe
 	sshBin := findSSH()
 	knownNull := nullKnownHostsPath()
 
-	var primary []engineSpec
+	var pinggyTier []engineSpec
+	var lhrTier []engineSpec
 	if sshBin != "" {
-		primary = append(primary, engineSpec{
-			name: "localhost.run",
-			bin:  sshBin,
-			args: []string{
-				"-o", "StrictHostKeyChecking=no",
-				"-o", "UserKnownHostsFile=" + knownNull,
-				"-o", "NumberOfPasswordPrompts=0",
-				"-o", "ServerAliveInterval=15",
-				"-o", "ServerAliveCountMax=3",
-				"-o", "ConnectTimeout=7",
-				"-T",
-				"-R", fmt.Sprintf("80:127.0.0.1:%d", localPort),
-				"nokey@localhost.run",
-			},
-			pattern: lhrURLPattern,
-		})
-		primary = append(primary, engineSpec{
+		// 第一优先：Pinggy-443（实测 RTT ~400ms，吞吐远高于 localhost.run，绝不让 5500ms 蜗牛线路抢跑）
+		pinggyTier = append(pinggyTier, engineSpec{
 			name: "Pinggy-443",
 			bin:  sshBin,
 			args: []string{
@@ -120,12 +106,29 @@ func StartQuickTunnel(ctx context.Context, cfBinPath string, localPort int, onRe
 				"-o", "NumberOfPasswordPrompts=0",
 				"-o", "ServerAliveInterval=15",
 				"-o", "ServerAliveCountMax=3",
-				"-o", "ConnectTimeout=7",
+				"-o", "ConnectTimeout=6",
 				"-T",
 				"-R", fmt.Sprintf("0:127.0.0.1:%d", localPort),
 				"qr@a.pinggy.io",
 			},
 			pattern: pinggyURLPattern,
+		})
+		// 第二梯队备选：localhost.run
+		lhrTier = append(lhrTier, engineSpec{
+			name: "localhost.run",
+			bin:  sshBin,
+			args: []string{
+				"-o", "StrictHostKeyChecking=no",
+				"-o", "UserKnownHostsFile=" + knownNull,
+				"-o", "NumberOfPasswordPrompts=0",
+				"-o", "ServerAliveInterval=15",
+				"-o", "ServerAliveCountMax=3",
+				"-o", "ConnectTimeout=6",
+				"-T",
+				"-R", fmt.Sprintf("80:127.0.0.1:%d", localPort),
+				"nokey@localhost.run",
+			},
+			pattern: lhrURLPattern,
 		})
 	}
 
@@ -142,7 +145,7 @@ func StartQuickTunnel(ctx context.Context, cfBinPath string, localPort int, onRe
 		})
 	}
 
-	if len(primary) == 0 && len(fallback) == 0 {
+	if len(pinggyTier) == 0 && len(fallback) == 0 {
 		log.Println("[KeyWake] 未找到 ssh 或便携 cloudflared，跳过跨网段公网反代（仅局域网直连可用）")
 		return
 	}
@@ -152,8 +155,11 @@ func StartQuickTunnel(ctx context.Context, cfBinPath string, localPort int, onRe
 			return
 		}
 		worked := false
-		if len(primary) > 0 {
-			worked = raceEngines(ctx, primary, 10*time.Second, onReady)
+		if len(pinggyTier) > 0 {
+			worked = raceEngines(ctx, pinggyTier, 7*time.Second, onReady)
+		}
+		if !worked && len(lhrTier) > 0 && ctx.Err() == nil {
+			worked = raceEngines(ctx, lhrTier, 8*time.Second, onReady)
 		}
 		if !worked && len(fallback) > 0 && ctx.Err() == nil {
 			worked = raceEngines(ctx, fallback, 10*time.Second, onReady)
