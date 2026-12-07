@@ -158,6 +158,24 @@ func (h *streamHub) notifyFileReceived(name string) {
 	}
 }
 
+func (h *streamHub) broadcastViewerText(raw []byte) {
+	h.mu.RLock()
+	viewers := h.snapshotViewersLocked()
+	h.mu.RUnlock()
+	for _, v := range viewers {
+		_ = v.WriteFrame(ws.OpText, raw)
+	}
+}
+
+func (h *streamHub) sendPadText(raw []byte) {
+	h.mu.RLock()
+	pad := h.padConn
+	h.mu.RUnlock()
+	if pad != nil {
+		_ = pad.WriteFrame(ws.OpText, raw)
+	}
+}
+
 func (h *streamHub) snapshotViewersLocked() []*ws.Conn {
 	list := make([]*ws.Conn, 0, len(h.viewers))
 	for v := range h.viewers {
@@ -373,13 +391,19 @@ func main() {
 							"rx_fps":     hub.lastFps.Load(),
 						})
 						_ = conn.WriteFrame(ws.OpText, pong)
+					} else if typ == "remote_cmd" {
+						cmdStr, _ := msg["cmd"].(string)
+						if cmdStr == "fullscreen" {
+							go capture.ToggleFullscreen()
+						}
+						hub.broadcastViewerText(payload)
 					}
 				}
 			}
 		}
 	}))
 
-	// 电脑大屏观战页入口：零延迟转发 Pad 推上来的 H.264 硬件流
+	// 电脑大屏观战页入口：零延迟转发 Pad 推上来的 H.264 硬件流 + 回传遥控状态给 Pad
 	mux.HandleFunc("/ws/view", auth(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := ws.Upgrade(w, r)
 		if err != nil {
@@ -394,8 +418,13 @@ func main() {
 			if err != nil {
 				return
 			}
-			if op == ws.OpText && strings.Contains(string(payload), "req_keyframe") {
-				hub.requestPadKeyframe()
+			if op == ws.OpText && len(payload) > 0 {
+				txt := string(payload)
+				if strings.Contains(txt, "req_keyframe") {
+					hub.requestPadKeyframe()
+				} else if strings.Contains(txt, "display_state") {
+					hub.sendPadText(payload)
+				}
 			}
 		}
 	}))
@@ -447,7 +476,7 @@ func main() {
 func printBanner(cfg *identity.KeyConfig, keyPath string, created bool, localURL string) {
 	ips := discovery.LocalIPv4List()
 	fmt.Println("============================================================")
-	fmt.Println("  ● KEYWAKE v0.6 — Pad 60FPS H.264 跨网免配置接管电脑大屏")
+	fmt.Println("  ● KEYWAKE v0.7 — Pad 遥控全屏 · 3K 无撕裂 60FPS 跨网投屏")
 	fmt.Println("============================================================")
 	fmt.Printf("  钥匙 ID  : %s  (等待 %s 自动认主...)\n", cfg.KeyID, cfg.PadName)
 	fmt.Printf("  钥匙文件 : %s%s\n", keyPath, map[bool]string{true: " [已新铸造]", false: ""}[created])

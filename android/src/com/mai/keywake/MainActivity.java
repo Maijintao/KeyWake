@@ -32,10 +32,10 @@ import java.net.URL;
 import java.util.List;
 
 /**
- * KeyWake v0.4 主页：
- * - 订阅全局唯一 BeaconListener 信标中心，永远把最新插入 U 盘的演讲电脑置顶首位；
- * - 实时展示严格握手确认状态、电脑端实收 FPS 与真实延迟（绝不自嗨）；
- * - 拔盘 5 秒自动清空列表，真正做到「跟着 U 盘走，一次演讲一绑定」。
+ * KeyWake v0.7 主页：
+ * 1. 前置连通握手预检：点连接先确认能真实握手电脑（并发测全部内网 IP，绝不误进反代），验证成功再弹系统录屏框，
+ *    彻底杜绝选“单个应用”时还没连上就切进 App 的盲区；
+ * 2. 讲台大屏全遥控面板：全屏、铺满比例、GPU 超清锐化、三档画质、刷新画面全部直接在 Pad 一键遥控，绝不用跑回讲台！
  */
 public class MainActivity extends Activity {
 
@@ -45,13 +45,16 @@ public class MainActivity extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private TextView keyIdText, statusText;
     private Button mainCastBtn, sendFileBtn, qualityBtn;
-    private LinearLayout hostListContainer;
+    private Button remoteFsBtn, remoteScaleBtn, remoteSharpBtn, remoteSyncBtn;
+    private LinearLayout remotePanel, hostListContainer;
 
+    private volatile boolean probing = false;
     private String pendingIp = "";
     private int pendingPort = KeyIdentity.DEFAULT_SERVICE_PORT;
     private String pendingTunnel = "";
     private String pendingHost = "";
     private String pendingSessionId = "";
+    private boolean pendingForceTunnel = false;
 
     private final BeaconListener.Callback hostCallback = host -> ui.post(() -> {
         renderHostList();
@@ -102,7 +105,7 @@ public class MainActivity extends Activity {
         topBar.addView(redDot, dotLp);
 
         TextView title = new TextView(this);
-        title.setText("KEYWAKE  v0.6");
+        title.setText("KEYWAKE  v0.7");
         title.setTextColor(0xFFF2F2F5);
         title.setTextSize(22f);
         title.setLetterSpacing(0.14f);
@@ -110,10 +113,10 @@ public class MainActivity extends Activity {
         topBar.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText("零配置跨网自动反代 · 无视校园网隔离 · 100% 跟随最新 U 盘");
+        sub.setText("先握手再投屏 · 3K VSync 无撕裂 · Pad 全遥控讲台大屏");
         sub.setTextColor(0xFF8E909A);
         sub.setTextSize(12.5f);
-        sub.setPadding(0, dp(6), 0, dp(22));
+        sub.setPadding(0, dp(6), 0, dp(20));
         root.addView(sub);
 
         LinearLayout card = new LinearLayout(this);
@@ -127,7 +130,7 @@ public class MainActivity extends Activity {
         root.addView(card);
 
         TextView tag = new TextView(this);
-        tag.setText("USB KEY IDENTITY · LIVE VERIFIED HANDSHAKE");
+        tag.setText("USB KEY IDENTITY · PRE-VERIFIED HANDSHAKE");
         tag.setTextColor(0xFF8E909A);
         tag.setTextSize(11f);
         tag.setLetterSpacing(0.12f);
@@ -145,7 +148,7 @@ public class MainActivity extends Activity {
         statusText.setTextSize(13.5f);
         card.addView(statusText);
 
-        mainCastBtn = makePillBtn("● 一键连接最新 U 盘电脑", true, v -> {
+        mainCastBtn = makePillBtn("● 一键握手投屏", true, v -> {
             if (ScreenCastService.isRunning()) {
                 Intent stop = new Intent(this, ScreenCastService.class);
                 stop.setAction(ScreenCastService.ACTION_STOP);
@@ -153,17 +156,47 @@ public class MainActivity extends Activity {
             } else {
                 BeaconListener.DiscoveredHost latest = BeaconListener.getLatestHost();
                 if (latest != null) {
-                    requestCastPermission(latest.ipsCsv, latest.port, latest.tunnelUrl, latest.host, latest.sessionId);
+                    preVerifyThenRequestCast(latest.ipsCsv, latest.port, latest.tunnelUrl, latest.host, latest.sessionId);
                 } else {
-                    requestCastPermission("", KeyIdentity.DEFAULT_SERVICE_PORT, "", "", "");
+                    Toast.makeText(this, "未发现 U 盘电脑，请先插入 U 盘启动电脑端或点「应急输 IP」", Toast.LENGTH_LONG).show();
                 }
             }
         });
         LinearLayout.LayoutParams bigLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        bigLp.topMargin = dp(18);
+        bigLp.topMargin = dp(16);
         card.addView(mainCastBtn, bigLp);
 
+        // ---- 讲台大屏远程遥控面板（全屏 / 比例 / 锐化 / 刷帧，不用跑回讲台！） ----
+        remotePanel = new LinearLayout(this);
+        remotePanel.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams rpLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        rpLp.topMargin = dp(14);
+        card.addView(remotePanel, rpLp);
+
+        TextView remoteLabel = new TextView(this);
+        remoteLabel.setText("讲台大屏远程遥控（在平板上直接控制电脑屏幕）");
+        remoteLabel.setTextColor(0xFF8E909A);
+        remoteLabel.setTextSize(11.5f);
+        remoteLabel.setPadding(dp(2), 0, 0, dp(8));
+        remotePanel.addView(remoteLabel);
+
+        LinearLayout remoteRow = new LinearLayout(this);
+        remoteRow.setOrientation(LinearLayout.HORIZONTAL);
+        remotePanel.addView(remoteRow, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        remoteFsBtn = makePillBtn("⛶ 电脑全屏", false, v -> sendRemoteCmd("fullscreen", "已发送：切换电脑全屏"));
+        remoteScaleBtn = makePillBtn("比例：完整满屏", false, v -> sendRemoteCmd("scale", "已切换电脑大屏铺满比例"));
+        remoteSharpBtn = makePillBtn("✦ 锐化：关", false, v -> sendRemoteCmd("sharp", "已切换电脑超清锐化"));
+        remoteSyncBtn = makePillBtn("↻ 刷帧", false, v -> sendRemoteCmd("sync", "已刷新画面关键帧"));
+        remoteRow.addView(remoteFsBtn, weightLp(0, 4));
+        remoteRow.addView(remoteScaleBtn, weightLp(4, 4));
+        remoteRow.addView(remoteSharpBtn, weightLp(4, 4));
+        remoteRow.addView(remoteSyncBtn, weightLp(4, 0));
+
+        // ---- 常用工具栏（甩文件 / 三档画质 / 应急输 IP / 钥匙） ----
         LinearLayout subRow = new LinearLayout(this);
         subRow.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
@@ -174,25 +207,27 @@ public class MainActivity extends Activity {
         sendFileBtn = makePillBtn("⬆ 甩文件打开", false, v -> openFilePickerForUpload());
         subRow.addView(sendFileBtn, weightLp(0, 4));
         qualityBtn = makePillBtn("画质：原生 3K", false, v -> {
-            boolean next = !ScreenCastService.isUltraMode();
-            ScreenCastService.setUltraMode(next);
+            int next = (ScreenCastService.getQualityTier() + 1) % 3;
+            ScreenCastService.setQualityTier(next);
             if (ScreenCastService.isRunning()) {
                 Intent sw = new Intent(this, ScreenCastService.class);
                 sw.setAction(ScreenCastService.ACTION_SWITCH_QUALITY);
                 startService(sw);
             }
             refreshUI();
-            Toast.makeText(this, next ? "已切至 原生 3K 超清 (24Mbps)" : "已切至 极速 1.6K 低延迟 (12Mbps)", Toast.LENGTH_SHORT).show();
+            String tip = next == ScreenCastService.QUALITY_3K ? "原生 3K (18Mbps · 60FPS)"
+                    : (next == ScreenCastService.QUALITY_2K ? "2K 丝滑 (12Mbps · 60FPS)" : "极速 1.6K (8Mbps · 60FPS)");
+            Toast.makeText(this, "已切至 " + tip, Toast.LENGTH_SHORT).show();
         });
         subRow.addView(qualityBtn, weightLp(4, 4));
         subRow.addView(makePillBtn("应急输 IP", false, v -> showManualIpDialog()), weightLp(4, 4));
         subRow.addView(makePillBtn("重配钥匙", false, v -> showEditKeyDialog()), weightLp(4, 0));
 
         TextView listHeader = new TextView(this);
-        listHeader.setText("当前在线的 U 盘演讲电脑（按最新插盘排序 · 拔盘 5 秒清空）");
+        listHeader.setText("当前在线的 U 盘演讲电脑（点击先验握手，确认畅通再投屏）");
         listHeader.setTextColor(0xFF8E909A);
         listHeader.setTextSize(12.5f);
-        listHeader.setPadding(dp(4), dp(26), 0, dp(10));
+        listHeader.setPadding(dp(4), dp(24), 0, dp(10));
         root.addView(listHeader);
 
         hostListContainer = new LinearLayout(this);
@@ -228,22 +263,69 @@ public class MainActivity extends Activity {
         ui.removeCallbacks(refreshTicker);
     }
 
-    private void requestCastPermission(String ip, int port, String tunnelUrl, String hostName, String sessionId) {
-        pendingIp = ip == null ? "" : ip;
-        pendingPort = port;
-        pendingTunnel = tunnelUrl == null ? "" : tunnelUrl;
-        pendingHost = hostName == null ? "" : hostName;
-        pendingSessionId = sessionId == null ? "" : sessionId;
-        MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
-        if (mpm != null) {
-            startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJ);
+    private void sendRemoteCmd(String cmd, String tip) {
+        if (!ScreenCastService.isRunning() || !ScreenCastService.isHandshakeOk()) {
+            Toast.makeText(this, "请先连接讲台电脑后再使用大屏遥控", Toast.LENGTH_SHORT).show();
+            return;
         }
+        Intent i = new Intent(this, ScreenCastService.class);
+        i.setAction(ScreenCastService.ACTION_REMOTE_CMD);
+        i.putExtra("cmd", cmd);
+        startService(i);
+        Toast.makeText(this, tip, Toast.LENGTH_SHORT).show();
     }
 
-    private void switchCastTarget(String ip, int port, String tunnelUrl, String hostName, String sessionId) {
+    /**
+     * 核心防盲区设计：先真实并发探测内网直连/跨网反代并拿到电脑 200 OK 握手确认，
+     * 100% 确认连通后再弹出系统录屏框！若连不上直接报错，绝不会在单应用投屏时莫名跳进 App！
+     */
+    private void preVerifyThenRequestCast(String ipsCsv, int port, String tunnelUrl, String hostName, String sessionId) {
+        if (probing) return;
+        probing = true;
+        statusText.setTextColor(0xFFFFB020);
+        statusText.setText("● 正在预检握手（优先并发直连内网，确认连通后再投屏）...");
+        mainCastBtn.setText("正在验证连接...");
+
+        new Thread(() -> {
+            ScreenCastService.RouteProbeResult pr =
+                    ScreenCastService.probeBestRoute(this, ipsCsv, port, tunnelUrl);
+            ui.post(() -> {
+                probing = false;
+                if (!pr.ok) {
+                    statusText.setTextColor(0xFFF21E18);
+                    statusText.setText("✕ 预检握手失败：" + pr.error);
+                    refreshUI();
+                    Toast.makeText(this, "无法连通电脑：" + pr.error, Toast.LENGTH_LONG).show();
+                    return;
+                }
+                String resolvedHost = !pr.host.isEmpty() ? pr.host : hostName;
+                String resolvedSid = !pr.sessionId.isEmpty() ? pr.sessionId : sessionId;
+                String routeTip = pr.viaTunnel
+                        ? ("跨网反代 · " + pr.rttMs + "ms")
+                        : ("内网直连 " + pr.bestIp + " · " + pr.rttMs + "ms");
+                statusText.setTextColor(0xFF39D98A);
+                statusText.setText("● 握手已确认 [" + routeTip + "]，请在弹窗中选择投屏内容");
+                Toast.makeText(this, "● 已连通 " + resolvedHost + " [" + routeTip + "]，确认即可开投！", Toast.LENGTH_SHORT).show();
+
+                pendingIp = pr.viaTunnel ? "" : pr.bestIp;
+                pendingPort = pr.port;
+                pendingTunnel = pr.tunnelUrl;
+                pendingHost = resolvedHost;
+                pendingSessionId = resolvedSid;
+                pendingForceTunnel = pr.viaTunnel;
+
+                MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+                if (mpm != null) {
+                    startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJ);
+                }
+            });
+        }, "KeyWake-PreVerify").start();
+    }
+
+    private void switchCastTarget(String ipsCsv, int port, String tunnelUrl, String hostName, String sessionId) {
         Intent i = new Intent(this, ScreenCastService.class);
         i.setAction(ScreenCastService.ACTION_CONNECT_HOST);
-        i.putExtra("ip", ip);
+        i.putExtra("ip", ipsCsv);
         i.putExtra("port", port);
         i.putExtra("tunnel_url", tunnelUrl);
         i.putExtra("host", hostName);
@@ -265,11 +347,13 @@ public class MainActivity extends Activity {
                 svc.putExtra("tunnel_url", pendingTunnel);
                 svc.putExtra("host", pendingHost);
                 svc.putExtra("session_id", pendingSessionId);
+                svc.putExtra("force_tunnel", pendingForceTunnel);
                 if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc);
                 else startService(svc);
                 refreshUI();
             } else {
-                Toast.makeText(this, "未授予屏幕投射权限", Toast.LENGTH_SHORT).show();
+                refreshUI();
+                Toast.makeText(this, "已取消屏幕投射授权", Toast.LENGTH_SHORT).show();
             }
         } else if (requestCode == REQ_PICK_FILE && resultCode == RESULT_OK && data != null && data.getData() != null) {
             uploadUriToComputer(data.getData());
@@ -298,8 +382,8 @@ public class MainActivity extends Activity {
         }
         BeaconListener.DiscoveredHost latest = BeaconListener.getLatestHost();
         if (latest != null) {
-            if (!latest.tunnelUrl.isEmpty()) return latest.tunnelUrl;
             if (!latest.ip.isEmpty()) return "http://" + latest.ip + ":" + latest.port;
+            if (!latest.tunnelUrl.isEmpty()) return latest.tunnelUrl;
         }
         return "";
     }
@@ -340,19 +424,6 @@ public class MainActivity extends Activity {
         }).start();
     }
 
-    private String resolveActiveIp() {
-        String cur = ScreenCastService.getConnectedIp();
-        if (!cur.isEmpty()) return cur;
-        BeaconListener.DiscoveredHost latest = BeaconListener.getLatestHost();
-        return latest != null ? latest.ip : "";
-    }
-
-    private int resolveActivePort() {
-        if (!ScreenCastService.getConnectedIp().isEmpty()) return ScreenCastService.getConnectedPort();
-        BeaconListener.DiscoveredHost latest = BeaconListener.getLatestHost();
-        return latest != null ? latest.port : KeyIdentity.DEFAULT_SERVICE_PORT;
-    }
-
     private String queryDisplayName(Uri uri) {
         try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
             if (c != null && c.moveToFirst()) {
@@ -370,26 +441,49 @@ public class MainActivity extends Activity {
     private void refreshUI() {
         KeyIdentity id = KeyIdentity.load(this);
         keyIdText.setText(id.isValid() ? id.keyId : "未绑定钥匙");
+
+        boolean live = ScreenCastService.isRunning() && ScreenCastService.isHandshakeOk();
         if (qualityBtn != null) {
-            boolean ultra = ScreenCastService.isUltraMode();
-            qualityBtn.setText(ultra ? "画质：原生 3K" : "画质：极速 1.6K");
-            setPillColor(qualityBtn, ultra ? 0xFF332022 : 0xFF282A32);
+            qualityBtn.setText("画质：" + ScreenCastService.qualityLabel());
+            int tier = ScreenCastService.getQualityTier();
+            setPillColor(qualityBtn, tier == ScreenCastService.QUALITY_3K ? 0xFF332022 : 0xFF282A32);
         }
+        if (remoteScaleBtn != null) {
+            remoteScaleBtn.setText("比例：" + ScreenCastService.scaleLabel());
+            setPillColor(remoteScaleBtn, live ? 0xFF282A32 : 0xFF1E2028);
+        }
+        if (remoteSharpBtn != null) {
+            boolean sh = ScreenCastService.isRemoteSharp();
+            remoteSharpBtn.setText(sh ? "✦ 锐化：开" : "✦ 锐化：关");
+            setPillColor(remoteSharpBtn, (live && sh) ? 0xFFF21E18 : (live ? 0xFF282A32 : 0xFF1E2028));
+        }
+        if (remoteFsBtn != null) {
+            setPillColor(remoteFsBtn, live ? 0xFF3A1D20 : 0xFF1E2028);
+        }
+        if (remoteSyncBtn != null) {
+            setPillColor(remoteSyncBtn, live ? 0xFF282A32 : 0xFF1E2028);
+        }
+        if (remotePanel != null) {
+            remotePanel.setAlpha(live ? 1.0f : 0.45f);
+        }
+
+        if (probing) return;
+
         if (ScreenCastService.isRunning()) {
             statusText.setText(ScreenCastService.getStatusLine());
-            statusText.setTextColor(ScreenCastService.isHandshakeOk() ? 0xFF39D98A : 0xFFF21E18);
+            statusText.setTextColor(live ? 0xFF39D98A : 0xFFF21E18);
             mainCastBtn.setText("■ 结束本次演讲投屏");
             setPillColor(mainCastBtn, 0xFF2C2E38);
         } else {
             BeaconListener.DiscoveredHost latest = BeaconListener.getLatestHost();
             if (latest != null) {
                 statusText.setTextColor(0xFF39D98A);
-                statusText.setText("● 已就绪（最新 U 盘电脑）：" + latest.host + " (" + latest.ip + ":" + latest.port + ")");
-                mainCastBtn.setText("● 一键连接 " + latest.host);
+                statusText.setText("● 已就绪（最新 U 盘电脑）：" + latest.host + " (" + latest.ipsCsv + ")");
+                mainCastBtn.setText("● 一键握手并投屏到 " + latest.host);
             } else {
                 statusText.setTextColor(0xFFF21E18);
                 statusText.setText("● 待命中 · 插入 KeyWake U 盘启动电脑端后自动出现");
-                mainCastBtn.setText("● 开启待命投屏（插盘自动秒连）");
+                mainCastBtn.setText("● 等待 U 盘电脑上线...");
             }
             setPillColor(mainCastBtn, 0xFFF21E18);
         }
@@ -400,7 +494,7 @@ public class MainActivity extends Activity {
         List<BeaconListener.DiscoveredHost> list = BeaconListener.getLiveHosts();
         if (list.isEmpty()) {
             TextView empty = new TextView(this);
-            empty.setText("暂无在线演讲电脑。\n将 KeyWake U 盘插入任意 Win / Mac 双击启动，此处立刻出现；演讲结束关窗拔盘，5 秒自动清零。");
+            empty.setText("暂无在线演讲电脑。\n将 KeyWake U 盘插入任意 Win / Mac 双击启动，此处立刻出现；演讲结束关窗拔盘，自动清零。");
             empty.setTextColor(0xFF6B6D78);
             empty.setTextSize(13f);
             empty.setPadding(dp(16), dp(20), dp(16), dp(20));
@@ -435,8 +529,8 @@ public class MainActivity extends Activity {
             info.addView(name);
 
             TextView meta = new TextView(this);
-            String tunTag = !h.tunnelUrl.isEmpty() ? " · ✦ 跨网反代就绪" : " · 局域网";
-            meta.setText(h.ip + ":" + h.port + tunTag);
+            String tunTag = !h.tunnelUrl.isEmpty() ? " · ✦ 跨网备用就绪" : " · 局域网";
+            meta.setText(h.ipsCsv + ":" + h.port + tunTag);
             meta.setTextColor(0xFF8E909A);
             meta.setTextSize(11.5f);
             meta.setPadding(0, dp(3), 0, 0);
@@ -447,7 +541,7 @@ public class MainActivity extends Activity {
                 if (ScreenCastService.isRunning()) {
                     switchCastTarget(h.ipsCsv, h.port, h.tunnelUrl, h.host, h.sessionId);
                 } else {
-                    requestCastPermission(h.ipsCsv, h.port, h.tunnelUrl, h.host, h.sessionId);
+                    preVerifyThenRequestCast(h.ipsCsv, h.port, h.tunnelUrl, h.host, h.sessionId);
                 }
             });
             item.addView(go);
@@ -461,7 +555,7 @@ public class MainActivity extends Activity {
 
     private void showManualIpDialog() {
         EditText input = new EditText(this);
-        input.setHint("输入电脑 IP，如：10.151.34.16");
+        input.setHint("输入电脑 IP，如：10.151.12.123");
         input.setSingleLine(true);
         new AlertDialog.Builder(this)
                 .setTitle("应急直连演讲电脑 IP")
@@ -477,7 +571,7 @@ public class MainActivity extends Activity {
                         try { port = Integer.parseInt(parts[1].trim()); } catch (Exception ignored) {}
                     }
                     if (ScreenCastService.isRunning()) switchCastTarget(ip, port, "", ip, "MANUAL-" + ip);
-                    else requestCastPermission(ip, port, "", ip, "MANUAL-" + ip);
+                    else preVerifyThenRequestCast(ip, port, "", ip, "MANUAL-" + ip);
                 })
                 .setNegativeButton("取消", null)
                 .show();
@@ -521,10 +615,10 @@ public class MainActivity extends Activity {
         Button b = new Button(this);
         b.setText(text);
         b.setAllCaps(false);
-        b.setTextSize(13f);
+        b.setTextSize(12.5f);
         b.setTextColor(Color.WHITE);
         setPillColor(b, red ? 0xFFF21E18 : 0xFF282A32);
-        b.setPadding(dp(14), dp(12), dp(14), dp(12));
+        b.setPadding(dp(10), dp(11), dp(10), dp(11));
         b.setOnClickListener(l);
         return b;
     }

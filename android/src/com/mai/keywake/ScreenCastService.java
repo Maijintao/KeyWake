@@ -22,19 +22,30 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.util.DisplayMetrics;
+import android.util.Log;
 import android.view.Display;
 import android.view.Surface;
 import android.view.WindowManager;
 import android.widget.Toast;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.json.JSONObject;
 
 /**
- * KeyWake v0.4 工业级 60FPS H.264 硬件投屏服务：
- * 1. 严格 HELLO <-> WELCOME 握手（2.5s 无确认立刻判定失败并报错，绝不自嗨）；
- * 2. 每 1.5s 双向 PING <-> PONG 心跳 + 实时回传电脑端实收 FPS 与延迟（4s 无回执自动判定断开）；
- * 3. 全局单实例信标中心：一旦检测到新插入 U 盘的电脑（新 session_id），立刻切断旧连接秒切新电脑；
- * 4. DisplayManager.DisplayListener 精准监听旋屏，复用同一个 VirtualDisplay 做原地 resize，Android 16 永不断开！
+ * KeyWake v0.7 工业级 60FPS H.264 硬件投屏 + 讲台大屏远程遥控服务：
+ * 1. 全内网 IP 并发竞速预检（给足 1800ms 超时，绝不把可直连的内网误踢进跨国公网反代成 PPT）；
+ * 2. 先验证连通握手成功，再弹系统录屏框（彻底解决单应用投屏没确认成功就切进 App 的盲区）；
+ * 3. 三档局域网画质热切（原生 3K 18Mbps / 2K 丝滑 12Mbps / 极速 1.6K 8Mbps），真公网反代自动切 1280P 2.2Mbps 30FPS 流畅档；
+ * 4. 支持从 Pad 实时遥控电脑大屏（全屏、铺满比例、GPU 超清锐化、强制刷帧）并双向同步状态！
  */
 public class ScreenCastService extends Service {
 
@@ -42,15 +53,34 @@ public class ScreenCastService extends Service {
     public static final String ACTION_STOP = "com.mai.keywake.CAST_STOP";
     public static final String ACTION_CONNECT_HOST = "com.mai.keywake.CONNECT_HOST";
     public static final String ACTION_SWITCH_QUALITY = "com.mai.keywake.SWITCH_QUALITY";
+    public static final String ACTION_REMOTE_CMD = "com.mai.keywake.REMOTE_CMD";
     public static final String ACTION_STATE_CHANGED = "com.mai.keywake.CAST_STATE";
+
+    public static final int QUALITY_3K = 0;   // 原生 3K (2520x1680 / 18Mbps / 60fps)
+    public static final int QUALITY_2K = 1;   // 2K 丝滑 (1920x1280 / 12Mbps / 60fps)
+    public static final int QUALITY_FAST = 2; // 极速 1.6K (1600x1066 / 8Mbps / 60fps)
 
     private static final String CHANNEL_ID = "keywake_cast_channel";
     private static final int NOTIF_ID = 19731;
 
+    public static final class RouteProbeResult {
+        public boolean ok;
+        public boolean viaTunnel;
+        public String bestIp = "";
+        public int port = KeyIdentity.DEFAULT_SERVICE_PORT;
+        public String tunnelUrl = "";
+        public String host = "";
+        public String sessionId = "";
+        public long rttMs = 0L;
+        public String error = "";
+    }
+
     private static volatile boolean sRunning = false;
-    private static volatile boolean sUltraMode = true;
+    private static volatile int sQualityTier = QUALITY_3K;
     private static volatile boolean sHandshakeOk = false;
     private static volatile boolean sViaTunnel = false;
+    private static volatile boolean sRemoteSharp = false;
+    private static volatile int sRemoteScale = 0; // 0=完整满屏, 1=零黑边铺满, 2=全屏拉伸
     private static volatile String sStatusLine = "未启动投屏";
     private static volatile String sConnectedIp = "";
     private static volatile int sConnectedPort = KeyIdentity.DEFAULT_SERVICE_PORT;
@@ -86,6 +116,111 @@ public class ScreenCastService extends Service {
     private String targetSessionId = "";
     private volatile byte[] lastConfigPacket = null;
 
+    /**
+     * 前置真实连通性预检：
+     * 1. 并发同时向所有候选内网 IP 探测 /api/info（1800ms 超时），只要任意内网网卡直连得通就立即锁定内网；
+     * 2. 全部内网确实不通时，才验证跨网公网反代域名是否 200 OK（彻底拦截 405/超时）。
+     */
+    public static RouteProbeResult probeBestRoute(Context ctx, String ipsCsv, int port, String tunnelUrl) {
+        RouteProbeResult res = new RouteProbeResult();
+        res.port = port;
+        res.tunnelUrl = tunnelUrl == null ? "" : tunnelUrl.trim();
+        KeyIdentity id = KeyIdentity.load(ctx);
+        String token = id.sessionToken();
+
+        List<String> lanIps = parseIps(ipsCsv);
+        if (!lanIps.isEmpty()) {
+            AtomicReference<RouteProbeResult> winner = new AtomicReference<>(null);
+            CountDownLatch doneAny = new CountDownLatch(1);
+            CountDownLatch doneAll = new CountDownLatch(lanIps.size());
+
+            for (String ip : lanIps) {
+                new Thread(() -> {
+                    try {
+                        RouteProbeResult r = probeOneHttp("http://" + ip + ":" + port, ip, port, "", false, token, 1800);
+                        if (r.ok && winner.compareAndSet(null, r)) {
+                            doneAny.countDown();
+                        }
+                    } finally {
+                        doneAll.countDown();
+                    }
+                }, "KeyWake-LanProbe-" + ip).start();
+            }
+            try {
+                // 等任一内网秒通，或最多等 1900ms 全部内网测完
+                if (!doneAny.await(1900L, TimeUnit.MILLISECONDS)) {
+                    doneAll.await(150L, TimeUnit.MILLISECONDS);
+                }
+            } catch (InterruptedException ignored) {
+            }
+            RouteProbeResult win = winner.get();
+            if (win != null && win.ok) {
+                return win;
+            }
+        }
+
+        if (!res.tunnelUrl.isEmpty()) {
+            RouteProbeResult tun = probeOneHttp(res.tunnelUrl, "", 443, res.tunnelUrl, true, token, 5500);
+            if (tun.ok) {
+                return tun;
+            }
+            res.error = tun.error;
+        } else {
+            res.error = "所有内网 IP 无法直连，且跨网反代尚未就绪（请稍候 3 秒再试）";
+        }
+        return res;
+    }
+
+    private static RouteProbeResult probeOneHttp(
+            String baseUrl, String ip, int port, String tunUrl, boolean viaTunnel, String token, int timeoutMs) {
+        RouteProbeResult r = new RouteProbeResult();
+        r.viaTunnel = viaTunnel;
+        r.bestIp = ip;
+        r.port = port;
+        r.tunnelUrl = tunUrl;
+        HttpURLConnection conn = null;
+        long t0 = System.currentTimeMillis();
+        try {
+            String url = baseUrl + "/api/info?token=" + Uri.encode(token);
+            conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setConnectTimeout(timeoutMs);
+            conn.setReadTimeout(timeoutMs);
+            conn.setRequestProperty("User-Agent", "KeyWake/0.7");
+            int code = conn.getResponseCode();
+            if (code == 200) {
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader br = new BufferedReader(
+                        new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) sb.append(line);
+                }
+                JSONObject obj = new JSONObject(sb.toString());
+                r.ok = true;
+                r.rttMs = Math.max(1L, System.currentTimeMillis() - t0);
+                r.host = obj.optString("host", ip);
+                r.sessionId = obj.optString("session_id", "");
+                Log.i("KeyWake", "Probe OK [" + (viaTunnel ? "TUNNEL" : "LAN") + "] " + baseUrl + " in " + r.rttMs + "ms");
+            } else {
+                r.error = "HTTP " + code + " (" + baseUrl + ")";
+            }
+        } catch (Exception e) {
+            r.error = e.getMessage();
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+        return r;
+    }
+
+    private static List<String> parseIps(String csv) {
+        List<String> list = new ArrayList<>();
+        if (csv == null || csv.trim().isEmpty()) return list;
+        for (String s : csv.split(",")) {
+            String t = s.trim();
+            if (!t.isEmpty() && !list.contains(t)) list.add(t);
+        }
+        return list;
+    }
+
     private final BeaconListener.Callback beaconCallback = host -> {
         if (!sRunning || mediaProjection == null) return;
         WsClient c = wsClient;
@@ -93,10 +228,9 @@ public class ScreenCastService extends Service {
         boolean newerSession = !host.sessionId.isEmpty()
                 && !host.sessionId.equals(sConnectedSessionId)
                 && !host.sessionId.equals(targetSessionId);
-        // 若当前未连上且拿到了新隧道（或原有隧道更新换了新域名），立刻自动连接/切换！
         boolean tunnelUpdated = needConnect && !host.tunnelUrl.isEmpty() && !host.tunnelUrl.equals(targetTunnel);
         if ((needConnect || newerSession || tunnelUpdated) && !connecting) {
-            connectToHost(host.ipsCsv, host.port, host.tunnelUrl, host.host, host.sessionId);
+            connectToHost(host.ipsCsv, host.port, host.tunnelUrl, host.host, host.sessionId, false);
         }
     };
 
@@ -117,22 +251,36 @@ public class ScreenCastService extends Service {
         if (wh[0] > 0 && wh[1] > 0 && (wh[0] != lastRawW || wh[1] != lastRawH)) {
             reconfigureEncoderInPlace();
             if (sHandshakeOk) {
-                updateState("● 旋屏已适配 → " + targetHost + " (" + sEncW + "×" + sEncH + ")",
-                        targetIp, targetPort, targetHost, targetSessionId);
+                refreshLiveStatusLine();
             }
         }
     };
 
     public static boolean isRunning() { return sRunning; }
     public static boolean isHandshakeOk() { return sHandshakeOk; }
-    public static boolean isUltraMode() { return sUltraMode; }
-    public static void setUltraMode(boolean ultra) { sUltraMode = ultra; }
+    public static int getQualityTier() { return sQualityTier; }
+    public static void setQualityTier(int tier) { sQualityTier = ((tier % 3) + 3) % 3; }
+    public static boolean isRemoteSharp() { return sRemoteSharp; }
+    public static int getRemoteScale() { return sRemoteScale; }
     public static String getStatusLine() { return sStatusLine; }
     public static String getConnectedIp() { return sConnectedIp; }
     public static int getConnectedPort() { return sConnectedPort; }
     public static String getConnectedTunnel() { return sConnectedTunnel; }
     public static boolean isViaTunnel() { return sViaTunnel; }
     public static String getConnectedHost() { return sConnectedHost; }
+
+    public static String qualityLabel() {
+        if (sViaTunnel && sHandshakeOk) return "跨网流畅 1.2K";
+        if (sQualityTier == QUALITY_3K) return "原生 3K";
+        if (sQualityTier == QUALITY_2K) return "2K 丝滑";
+        return "极速 1.6K";
+    }
+
+    public static String scaleLabel() {
+        if (sRemoteScale == 1) return "零黑边铺满";
+        if (sRemoteScale == 2) return "全屏拉伸";
+        return "完整满屏";
+    }
 
     @Override public IBinder onBind(Intent intent) { return null; }
 
@@ -151,14 +299,20 @@ public class ScreenCastService extends Service {
             }
             return START_STICKY;
         }
+        if (ACTION_REMOTE_CMD.equals(act)) {
+            String cmd = intent.getStringExtra("cmd");
+            sendRemoteCmd(cmd);
+            return START_STICKY;
+        }
         if (ACTION_CONNECT_HOST.equals(act)) {
             String ip = intent.getStringExtra("ip");
             int port = intent.getIntExtra("port", KeyIdentity.DEFAULT_SERVICE_PORT);
             String tun = intent.getStringExtra("tunnel_url");
             String host = intent.getStringExtra("host");
             String sid = intent.getStringExtra("session_id");
+            boolean forceTun = intent.getBooleanExtra("force_tunnel", false);
             if (((ip != null && !ip.isEmpty()) || (tun != null && !tun.isEmpty())) && mediaProjection != null) {
-                connectToHost(ip, port, tun, host, sid == null ? "" : sid);
+                connectToHost(ip, port, tun, host, sid == null ? "" : sid, forceTun);
             }
             return START_STICKY;
         }
@@ -170,8 +324,9 @@ public class ScreenCastService extends Service {
             String reqTun = intent.getStringExtra("tunnel_url");
             String reqHost = intent.getStringExtra("host");
             String reqSid = intent.getStringExtra("session_id");
+            boolean forceTun = intent.getBooleanExtra("force_tunnel", false);
 
-            startForegroundCompat("KeyWake 正在初始化 60FPS 硬件投屏...");
+            startForegroundCompat("KeyWake 正在启动 60FPS 硬件投屏...");
 
             try {
                 MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
@@ -195,18 +350,18 @@ public class ScreenCastService extends Service {
 
                 sRunning = true;
                 sHandshakeOk = false;
+                sViaTunnel = forceTun;
                 reconfigureEncoderInPlace();
                 BeaconListener.addListener(this, beaconCallback);
                 startHeartbeatLoop();
 
-                // 优先连最新插 U 盘的实时主机（支持多网卡内网探测或跨网云反代！）
                 BeaconListener.DiscoveredHost latest = BeaconListener.getLatestHost();
                 if ((reqIp != null && !reqIp.isEmpty()) || (reqTun != null && !reqTun.isEmpty())) {
-                    connectToHost(reqIp, reqPort, reqTun, reqHost, reqSid == null ? "" : reqSid);
+                    connectToHost(reqIp, reqPort, reqTun, reqHost, reqSid == null ? "" : reqSid, forceTun);
                 } else if (latest != null) {
-                    connectToHost(latest.ipsCsv, latest.port, latest.tunnelUrl, latest.host, latest.sessionId);
+                    connectToHost(latest.ipsCsv, latest.port, latest.tunnelUrl, latest.host, latest.sessionId, false);
                 } else {
-                    updateState("硬件编码就绪 · 插入 KeyWake U 盘即自动跨网握手...", "", reqPort, "", "");
+                    updateState("硬件编码就绪 · 插入 KeyWake U 盘即自动连接...", "", reqPort, "", "");
                 }
             } catch (Exception e) {
                 toastUi("启动硬件投屏失败：" + e.getMessage());
@@ -216,18 +371,40 @@ public class ScreenCastService extends Service {
         return START_STICKY;
     }
 
-    private void connectToHost(String ipsCsv, int port, String tunnelUrl, String hostName, String sessionId) {
+    private void sendRemoteCmd(String cmd) {
+        if (cmd == null || cmd.isEmpty()) return;
+        WsClient c = wsClient;
+        if (c == null || !c.isConnected() || !sHandshakeOk) {
+            toastUi("请先连接讲台电脑后再遥控大屏");
+            return;
+        }
+        new Thread(() -> {
+            try {
+                if ("sharp".equals(cmd)) {
+                    boolean next = !sRemoteSharp;
+                    sRemoteSharp = next;
+                    c.sendText("{\"type\":\"remote_cmd\",\"cmd\":\"sharp\",\"value\":" + next + "}");
+                } else if ("scale".equals(cmd)) {
+                    int next = (sRemoteScale + 1) % 3;
+                    sRemoteScale = next;
+                    c.sendText("{\"type\":\"remote_cmd\",\"cmd\":\"scale\",\"value\":" + next + "}");
+                } else {
+                    c.sendText("{\"type\":\"remote_cmd\",\"cmd\":\"" + cmd + "\"}");
+                }
+                broadcastUiRefresh();
+            } catch (Exception e) {
+                toastUi("遥控指令发送失败：" + e.getMessage());
+            }
+        }, "KeyWake-RemoteCmd").start();
+    }
+
+    private void connectToHost(
+            String ipsCsv, int port, String tunnelUrl, String hostName, String sessionId, boolean forceTunnel) {
         if (connecting) return;
         connecting = true;
         targetIpsCsv = ipsCsv == null ? "" : ipsCsv.trim();
-        String firstIp = "";
-        if (!targetIpsCsv.isEmpty()) {
-            String[] arr = targetIpsCsv.split(",");
-            for (String s : arr) {
-                if (!s.trim().isEmpty()) { firstIp = s.trim(); break; }
-            }
-        }
-        targetIp = firstIp;
+        List<String> ipList = parseIps(targetIpsCsv);
+        targetIp = ipList.isEmpty() ? "" : ipList.get(0);
         targetPort = port;
         targetTunnel = tunnelUrl == null ? "" : tunnelUrl.trim();
         targetHost = (hostName == null || hostName.isEmpty()) ? targetIp : hostName;
@@ -275,6 +452,10 @@ public class ScreenCastService extends Service {
                                 refreshLiveStatusLine();
                             } else if ("req_keyframe".equals(type)) {
                                 requestSyncFrame();
+                            } else if ("display_state".equals(type)) {
+                                sRemoteSharp = obj.optBoolean("sharp", sRemoteSharp);
+                                sRemoteScale = obj.optInt("scale", sRemoteScale);
+                                broadcastUiRefresh();
                             }
                         } catch (Exception ignored) {
                         }
@@ -290,47 +471,78 @@ public class ScreenCastService extends Service {
                         if (sRunning) {
                             updateState("✕ 与 " + targetHost + " 断开（" + reason + "），等待新 U 盘接入...",
                                     "", targetPort, "", "");
-                            if (wasOk) toastUi("演讲电脑已断开，等待新 U 盘插入");
+                            if (wasOk) toastUi("⚠ 与演讲电脑断开连接，请检查电脑窗口");
                         }
                     }
                 };
 
-                // 智能双模选路：先依次快测所有候选内网 IP（每个 550ms）；全部被校园网隔断则自动无缝切换跨网云反代 (WSS 443)！
                 WsClient client = null;
                 boolean usedTunnel = false;
-                if (!targetIpsCsv.isEmpty()) {
-                    for (String cand : targetIpsCsv.split(",")) {
-                        String candIp = cand.trim();
-                        if (candIp.isEmpty()) continue;
-                        updateState("正在尝试内网直连 " + targetHost + " (" + candIp + ")...", "", targetPort, targetHost, "");
+
+                // 阶段 1：并发竞速全部候选内网 IP（给足 1800ms 超时，绝不把可直连的内网误踢进跨国公网反代！）
+                if (!forceTunnel && !ipList.isEmpty()) {
+                    updateState("正在并发直连 " + targetHost + " (" + targetIpsCsv + ")...", "", targetPort, targetHost, "");
+                    if (ipList.size() == 1) {
                         try {
-                            WsClient lanClient = new WsClient(candIp, targetPort, path, false, wsListener);
-                            lanClient.connect(550);
+                            WsClient lanClient = new WsClient(ipList.get(0), targetPort, path, false, wsListener);
+                            lanClient.connect(1800);
                             client = lanClient;
-                            targetIp = candIp;
-                            break;
-                        } catch (Exception lanErr) {
-                            // 此网卡 IP 被校园网隔离，继续尝试下一个网卡或跨网反代
+                            targetIp = ipList.get(0);
+                        } catch (Exception ignored) {
+                        }
+                    } else {
+                        AtomicReference<WsClient> winClient = new AtomicReference<>(null);
+                        AtomicReference<String> winIp = new AtomicReference<>("");
+                        CountDownLatch winLatch = new CountDownLatch(1);
+                        CountDownLatch allLatch = new CountDownLatch(ipList.size());
+                        for (String candIp : ipList) {
+                            new Thread(() -> {
+                                WsClient c = new WsClient(candIp, targetPort, path, false, wsListener);
+                                try {
+                                    c.connect(1800);
+                                    if (winClient.compareAndSet(null, c)) {
+                                        winIp.set(candIp);
+                                        winLatch.countDown();
+                                    } else {
+                                        c.close("lost race");
+                                    }
+                                } catch (Exception ignored) {
+                                } finally {
+                                    allLatch.countDown();
+                                }
+                            }, "KeyWake-WsRace-" + candIp).start();
+                        }
+                        try {
+                            if (!winLatch.await(1900L, TimeUnit.MILLISECONDS)) {
+                                allLatch.await(150L, TimeUnit.MILLISECONDS);
+                            }
+                        } catch (InterruptedException ignored) {
+                        }
+                        if (winClient.get() != null) {
+                            client = winClient.get();
+                            targetIp = winIp.get();
                         }
                     }
                 }
+
+                // 阶段 2：全部内网确实被隔离后，才降级走跨网公网反代 (WSS 443)
                 if (client == null && !targetTunnel.isEmpty()) {
                     String tunHost = Uri.parse(targetTunnel).getHost();
                     if (tunHost != null && !tunHost.isEmpty()) {
-                        updateState("内网已隔离，正在切换跨网自动反代 → " + targetHost + "...", "", 443, targetHost, "");
+                        updateState("内网已隔离，正在通过跨网反代连接 " + targetHost + "...", "", 443, targetHost, "");
                         WsClient tunClient = new WsClient(tunHost, 443, path, true, wsListener);
                         tunClient.connect(6000);
                         client = tunClient;
                         usedTunnel = true;
                     }
                 }
+
                 if (client == null) {
-                    updateState("✕ 无法连通 " + targetHost + "（跨网反代生成中，请稍候 3 秒自动重连...）",
-                            "", targetPort, "", "");
+                    updateState("✕ 无法连通 " + targetHost + "（请确认电脑端窗口仍在运行）", "", targetPort, "", "");
+                    toastUi("投屏失败：无法连通 " + targetHost);
                     return;
                 }
 
-                // 走公网反代时自动适配清晰流畅码率（6Mbps），同局域网跑满 24Mbps 原生 3K
                 boolean prevViaTunnel = sViaTunnel;
                 sViaTunnel = usedTunnel;
                 if (prevViaTunnel != usedTunnel) {
@@ -365,9 +577,9 @@ public class ScreenCastService extends Service {
                 }
                 requestSyncFrame();
                 refreshLiveStatusLine();
-                String routeName = usedTunnel ? "跨网云反代" : "局域网直连";
-                startForegroundCompat("已握手 [" + routeName + "] → " + targetHost);
-                toastUi("握手成功 [" + routeName + "] → " + targetHost);
+                String routeName = usedTunnel ? "跨网反代" : ("内网直连 " + targetIp);
+                startForegroundCompat("● 投屏中 [" + routeName + "] → " + targetHost);
+                toastUi("● 投屏成功 [" + routeName + "] → " + targetHost);
             } catch (Exception e) {
                 sHandshakeOk = false;
                 updateState("✕ 连接失败 (" + targetHost + ")：" + e.getMessage(), "", targetPort, "", "");
@@ -378,7 +590,6 @@ public class ScreenCastService extends Service {
         }, "KeyWake-DualRouteConnect").start();
     }
 
-    /** 双向心跳守护线程：每 1.5s 发 PING，连续 4.5s 收不到电脑 PONG 立刻判定掉线断开，绝不自嗨！ */
     private void startHeartbeatLoop() {
         heartbeatThread = new Thread(() -> {
             int zeroFpsStreak = 0;
@@ -390,12 +601,12 @@ public class ScreenCastService extends Service {
                     continue;
                 }
                 long now = System.currentTimeMillis();
-                if (lastPongAt > 0 && now - lastPongAt > 4500L) {
+                if (lastPongAt > 0 && now - lastPongAt > 5000L) {
                     c.close("heartbeat timeout");
                     wsClient = null;
                     sHandshakeOk = false;
                     updateState("✕ 心跳超时（电脑已关窗或拔盘），已自动断开", "", targetPort, "", "");
-                    toastUi("电脑端无响应，已自动断开投屏");
+                    toastUi("⚠ 电脑端无响应，已自动断开投屏");
                     continue;
                 }
                 try {
@@ -405,7 +616,6 @@ public class ScreenCastService extends Service {
                     wsClient = null;
                     sHandshakeOk = false;
                 }
-                // 画面持续推送但编码线程异常停摆检测
                 if (!encoding) {
                     zeroFpsStreak++;
                     if (zeroFpsStreak >= 2) {
@@ -422,11 +632,12 @@ public class ScreenCastService extends Service {
 
     private void refreshLiveStatusLine() {
         if (!sHandshakeOk) return;
-        String route = sViaTunnel ? "[跨网反代]" : "[内网直连]";
+        String route = sViaTunnel ? "[跨网反代]" : ("[内网直连 " + targetIp + "]");
         String viewerTip = lastViewers > 0 ? ("电脑实收 " + lastRxFps + " FPS") : "等待电脑窗口";
         String rttTip = lastRttMs > 0 ? (" · " + lastRttMs + "ms") : "";
-        updateState("● " + route + " → " + targetHost + " (" + sEncW + "×" + sEncH + ") · " + viewerTip + rttTip,
-                targetIp, targetPort, targetHost, targetSessionId);
+        String line = "● " + route + " → " + targetHost + " (" + sEncW + "×" + sEncH + ") · " + viewerTip + rttTip;
+        updateState(line, targetIp, targetPort, targetHost, targetSessionId);
+        startForegroundCompat(line);
     }
 
     private int[] readRealScreenSize() {
@@ -454,8 +665,29 @@ public class ScreenCastService extends Service {
             lastRawW = rawW;
             lastRawH = rawH;
 
-            int maxEdge = sViaTunnel ? 1600 : (sUltraMode ? 2560 : 1680);
-            int bitrate = sViaTunnel ? 3_500_000 : (sUltraMode ? 24_000_000 : 12_000_000);
+            int maxEdge;
+            int bitrate;
+            int fps;
+            if (sViaTunnel) {
+                // 真正走公网反代时，严格控制在公网吞吐甜点区（1280P / 2.2Mbps / 30FPS），绝不堵死成 PPT！
+                maxEdge = 1280;
+                bitrate = 2_200_000;
+                fps = 30;
+            } else if (sQualityTier == QUALITY_3K) {
+                // 原生 3K 黄金码率（18Mbps）：保持原生像素锐利度同时大幅降低 MacBook Air 解码瞬时负载
+                maxEdge = 2560;
+                bitrate = 18_000_000;
+                fps = 60;
+            } else if (sQualityTier == QUALITY_2K) {
+                maxEdge = 1920;
+                bitrate = 12_000_000;
+                fps = 60;
+            } else {
+                maxEdge = 1600;
+                bitrate = 8_000_000;
+                fps = 60;
+            }
+
             float scale = Math.min(1f, (float) maxEdge / Math.max(rawW, rawH));
             int encW = align16(Math.round(rawW * scale));
             int encH = align16(Math.round(rawH * scale));
@@ -463,14 +695,14 @@ public class ScreenCastService extends Service {
             sEncH = encH;
 
             try {
-                MediaFormat fmt = buildAvcFormat(encW, encH, bitrate, true);
+                MediaFormat fmt = buildAvcFormat(encW, encH, bitrate, fps, true);
                 codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
                 try {
                     codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
                 } catch (Exception fallbackEx) {
                     codec.release();
                     codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
-                    fmt = buildAvcFormat(encW, encH, bitrate, false);
+                    fmt = buildAvcFormat(encW, encH, bitrate, fps, false);
                     codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
                 }
                 inputSurface = codec.createInputSurface();
@@ -496,16 +728,16 @@ public class ScreenCastService extends Service {
         }
     }
 
-    private MediaFormat buildAvcFormat(int encW, int encH, int bitrate, boolean highProfile) {
+    private MediaFormat buildAvcFormat(int encW, int encH, int bitrate, int fps, boolean highProfile) {
         MediaFormat fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, encW, encH);
         fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
         fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
-        fmt.setInteger(MediaFormat.KEY_FRAME_RATE, 60);
+        fmt.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
         fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
         fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
         if (Build.VERSION.SDK_INT >= 29) fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
         if (Build.VERSION.SDK_INT >= 30) fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
-        fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, 60);
+        fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, fps);
         fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 500_000L);
         if (highProfile) {
             fmt.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh);
@@ -630,7 +862,7 @@ public class ScreenCastService extends Service {
         PendingIntent pi = PendingIntent.getActivity(this, 1, openIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification notif = new Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("KeyWake v0.6 · 跨网硬件投屏")
+                .setContentTitle("KeyWake v0.7 · 跨网硬件投屏")
                 .setContentText(text)
                 .setSmallIcon(android.R.drawable.ic_menu_share)
                 .setContentIntent(pi)
@@ -649,6 +881,10 @@ public class ScreenCastService extends Service {
         sConnectedPort = port;
         sConnectedHost = host == null ? "" : host;
         sConnectedSessionId = sid == null ? "" : sid;
+        broadcastUiRefresh();
+    }
+
+    private void broadcastUiRefresh() {
         Intent i = new Intent(ACTION_STATE_CHANGED);
         i.setPackage(getPackageName());
         sendBroadcast(i);

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>KeyWake v0.3 · 超清 60FPS 硬件投屏</title>
+<title>KeyWake v0.7 · 3K 60FPS 无撕裂大屏</title>
 <style>
 :root {
   --bg: #000000;
@@ -21,24 +21,20 @@ html, body {
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif;
 }
 
-/* 100% 铺满视口舞台，彻底消灭“缩小一圈黑边” */
 #stage {
   position: fixed; inset: 0; width: 100vw; height: 100vh;
   display: flex; align-items: center; justify-content: center;
   background: #000; overflow: hidden;
 }
-#videoCanvas {
+.vcanvas {
+  position: absolute; inset: 0;
   width: 100vw; height: 100vh; display: block;
   object-fit: contain;
 }
-#videoCanvas.mode-cover {
-  object-fit: cover;
-}
-#videoCanvas.mode-fill {
-  object-fit: fill;
-}
+.vcanvas.hidden { display: none; }
+.vcanvas.mode-cover { object-fit: cover; }
+.vcanvas.mode-fill { object-fit: fill; }
 
-/* 等待 Pad 自动认主时的 Nothing 黑红工业待命页 */
 #waiting {
   position: fixed; inset: 0; z-index: 10; display: flex; flex-direction: column;
   align-items: center; justify-content: center; background: #0B0C10;
@@ -69,9 +65,8 @@ html, body {
   padding: 6px 16px; border-radius: 999px; background: rgba(242,30,24,0.12);
   border: 1px solid rgba(242,30,24,0.3); margin-bottom: 16px;
 }
-.wait-sub { font-size: 13.5px; color: var(--muted); text-align: center; line-height: 1.7; max-width: 480px; }
+.wait-sub { font-size: 13.5px; color: var(--muted); text-align: center; line-height: 1.7; max-width: 500px; }
 
-/* 极简悬浮控制栏（静止 2.2 秒自动隐形，绝不遮挡答辩画面） */
 #hud {
   position: fixed; top: 14px; left: 50%; transform: translateX(-50%); z-index: 25;
   display: flex; align-items: center; gap: 8px; padding: 7px 13px;
@@ -121,7 +116,9 @@ html, body {
 </head>
 <body>
 <div id="stage">
-  <canvas id="videoCanvas"></canvas>
+  <!-- 双 Canvas 零开销切换：默认 2D 零拷贝 GPU 合成（3K 60FPS 零撕裂零负载），开启锐化秒切 WebGL2 CAS -->
+  <canvas id="canvas2d" class="vcanvas"></canvas>
+  <canvas id="canvasGL" class="vcanvas hidden"></canvas>
 </div>
 
 <div id="waiting">
@@ -129,8 +126,8 @@ html, body {
   <h1 class="wait-title">KEYWAKE</h1>
   <div class="wait-key" id="waitKey">KEY · LOADING</div>
   <div class="wait-sub">
-    正在广播专属认主信标 · 原生 3K 60FPS 零延迟硬解就绪<br/>
-    打开 OPPO Pad Mini 上的 KeyWake 即可 1 秒满屏投射。
+    正在广播专属认主信标 · 原生 3K 60FPS VSync 无撕裂硬解就绪<br/>
+    全屏 / 比例 / 锐化 / 画质均可在 OPPO Pad Mini 上直接远程遥控。
   </div>
 </div>
 
@@ -140,7 +137,7 @@ html, body {
   <span class="stat muted" id="metaText">-- · -- FPS</span>
   <button class="btn red" onclick="toggleFullscreen()">⛶ 全屏</button>
   <button class="btn" id="btnScale" onclick="cycleScaleMode()">比例：完整满屏</button>
-  <button class="btn on" id="btnSharp" onclick="toggleSharp()">✦ 超清锐化：开</button>
+  <button class="btn" id="btnSharp" onclick="toggleSharp()">✦ 超清锐化：关</button>
   <button class="btn" onclick="requestSync()">↻ 刷新</button>
   <button class="btn" onclick="toggleDrawer()">⇄ 文件</button>
 </div>
@@ -159,28 +156,27 @@ html, body {
 const params = new URLSearchParams(location.search);
 const TOKEN = params.get('token') || '';
 
-const canvas = document.getElementById('videoCanvas');
+const canvas2d = document.getElementById('canvas2d');
+const canvasGL = document.getElementById('canvasGL');
 const waitingEl = document.getElementById('waiting');
 const hudEl = document.getElementById('hud');
 const stDot = document.getElementById('stDot');
 const stText = document.getElementById('stText');
 const metaText = document.getElementById('metaText');
 
-// ---- WebGL2 GPU 零拷贝渲染 + CAS 对比度自适应超清锐化引擎 ----
+// ---- 双引擎 VSync 无撕裂渲染：2D 零拷贝原画（默认极速） + WebGL2 CAS 锐化（按需遥控） ----
+const ctx2d = canvas2d.getContext('2d', { alpha: false });
 let gl = null, glProg = null, glTex = null, uSharpLoc = null, uTexelLoc = null;
-let ctx2d = null;
-let sharpEnabled = true;
-let scaleMode = 0; // 0=contain(完整等比撑满), 1=cover(零黑边铺满), 2=fill(拉伸铺满)
+let sharpEnabled = false; // 默认极速零拷贝原画，杜绝 3K 纹理拷贝拖慢与撕裂；Pad 可一键开启 CAS 锐化
+let scaleMode = 0;        // 0=contain(完整满屏), 1=cover(零黑边铺满), 2=fill(全屏拉伸)
 
-function initRenderer() {
-  gl = canvas.getContext('webgl2', {
+function ensureWebGL() {
+  if (gl) return true;
+  gl = canvasGL.getContext('webgl2', {
     alpha: false, antialias: false, depth: false, stencil: false,
-    desynchronized: true, powerPreference: 'high-performance'
+    powerPreference: 'high-performance'
   });
-  if (!gl) {
-    ctx2d = canvas.getContext('2d', { alpha: false, desynchronized: true });
-    return;
-  }
+  if (!gl) return false;
 
   const vsSrc = `#version 300 es
   in vec2 aPos;
@@ -190,7 +186,6 @@ function initRenderer() {
     gl_Position = vec4(aPos, 0.0, 1.0);
   }`;
 
-  // AMD FidelityFX CAS 启发式对比度自适应锐化 Shader：只锐化文字与线条边缘，绝不放大噪点或产生白边光晕
   const fsSrc = `#version 300 es
   precision highp float;
   uniform sampler2D uTex;
@@ -200,21 +195,13 @@ function initRenderer() {
   out vec4 fragColor;
   void main() {
     vec3 c = texture(uTex, vUv).rgb;
-    if (uSharp <= 0.001) {
-      fragColor = vec4(c, 1.0);
-      return;
-    }
     vec3 n = texture(uTex, vUv + vec2(0.0, -uTexel.y)).rgb;
     vec3 s = texture(uTex, vUv + vec2(0.0,  uTexel.y)).rgb;
     vec3 w = texture(uTex, vUv + vec2(-uTexel.x, 0.0)).rgb;
     vec3 e = texture(uTex, vUv + vec2( uTexel.x, 0.0)).rgb;
-
     vec3 mn = min(c, min(min(n, s), min(w, e)));
     vec3 mx = max(c, max(max(n, s), max(w, e)));
-
-    // 自适应权重：高对比边缘（PPT 黑字白底/代码）精准增强，平滑渐变区自动衰减
-    vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(0.001)), 0.0, 1.0);
-    amp = sqrt(amp);
+    vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(0.001)), 0.0, 1.0));
     vec3 weight = -amp * (uSharp * 0.22);
     vec3 outCol = (c + (n + s + w + e) * weight) / (1.0 + 4.0 * weight);
     fragColor = vec4(clamp(outCol, 0.0, 1.0), 1.0);
@@ -248,80 +235,152 @@ function initRenderer() {
 
   uSharpLoc = gl.getUniformLocation(glProg, 'uSharp');
   uTexelLoc = gl.getUniformLocation(glProg, 'uTexel');
+  return true;
 }
-initRenderer();
 
-function renderVideoFrame(frame) {
+// VSync 垂直同步渲染循环：始终只渲染最新一帧，彻底消除物理撕裂且零延迟堆积
+let pendingFrame = null;
+let rafScheduled = false;
+
+function scheduleFrameRender(frame) {
+  if (pendingFrame) {
+    pendingFrame.close();
+  }
+  pendingFrame = frame;
+  if (!rafScheduled) {
+    rafScheduled = true;
+    requestAnimationFrame(flushPendingFrame);
+  }
+}
+
+function flushPendingFrame() {
+  rafScheduled = false;
+  const frame = pendingFrame;
+  pendingFrame = null;
+  if (!frame) return;
+
   const fw = frame.displayWidth;
   const fh = frame.displayHeight;
-  if (canvas.width !== fw || canvas.height !== fh) {
-    canvas.width = fw;
-    canvas.height = fh;
-    curW = fw;
-    curH = fh;
-    if (gl) gl.viewport(0, 0, fw, fh);
-  }
-  if (gl) {
+  curW = fw;
+  curH = fh;
+
+  if (sharpEnabled && ensureWebGL()) {
+    if (canvasGL.width !== fw || canvasGL.height !== fh) {
+      canvasGL.width = fw;
+      canvasGL.height = fh;
+      gl.viewport(0, 0, fw, fh);
+    }
     gl.bindTexture(gl.TEXTURE_2D, glTex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
     gl.uniform2f(uTexelLoc, 1.0 / fw, 1.0 / fh);
-    gl.uniform1f(uSharpLoc, sharpEnabled ? 0.85 : 0.0);
+    gl.uniform1f(uSharpLoc, 0.85);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-  } else if (ctx2d) {
-    ctx2d.imageSmoothingEnabled = true;
-    ctx2d.imageSmoothingQuality = 'high';
+  } else {
+    if (canvas2d.width !== fw || canvas2d.height !== fh) {
+      canvas2d.width = fw;
+      canvas2d.height = fh;
+    }
     ctx2d.drawImage(frame, 0, 0, fw, fh);
+  }
+
+  frame.close();
+  fpsCount++;
+  if (!waitingEl.classList.contains('hidden')) {
+    waitingEl.classList.add('hidden');
+    stDot.classList.add('live');
+    stText.textContent = 'LIVE · VSYNC';
+    wakeHud();
   }
 }
 
-function toggleSharp() {
-  sharpEnabled = !sharpEnabled;
+function applyCanvasVisibility() {
+  if (sharpEnabled && ensureWebGL()) {
+    canvas2d.classList.add('hidden');
+    canvasGL.classList.remove('hidden');
+  } else {
+    canvasGL.classList.add('hidden');
+    canvas2d.classList.remove('hidden');
+  }
+}
+
+function applyScaleClasses() {
+  [canvas2d, canvasGL].forEach(c => {
+    c.classList.remove('mode-cover', 'mode-fill');
+    if (scaleMode === 1) c.classList.add('mode-cover');
+    else if (scaleMode === 2) c.classList.add('mode-fill');
+  });
+}
+
+function pushDisplayStateToPad() {
+  if (ws && ws.readyState === 1) {
+    ws.send(JSON.stringify({
+      type: 'display_state',
+      sharp: sharpEnabled,
+      scale: scaleMode,
+      fullscreen: !!document.fullscreenElement
+    }));
+  }
+}
+
+function setSharp(enabled, silent) {
+  sharpEnabled = !!enabled;
+  applyCanvasVisibility();
   const b = document.getElementById('btnSharp');
   b.textContent = sharpEnabled ? '✦ 超清锐化：开' : '✦ 超清锐化：关';
   b.classList.toggle('on', sharpEnabled);
-  toast(sharpEnabled ? '已开启 GPU CAS 自适应超清锐化' : '已切换原始直出画面');
+  if (!silent) toast(sharpEnabled ? '已开启 GPU CAS 超清锐化' : '已切回极速原画零拷贝渲染');
+  requestSync();
+  pushDisplayStateToPad();
 }
 
-function cycleScaleMode() {
-  scaleMode = (scaleMode + 1) % 3;
-  canvas.classList.remove('mode-cover', 'mode-fill');
+function toggleSharp() {
+  setSharp(!sharpEnabled, false);
+}
+
+function setScaleMode(mode, silent) {
+  scaleMode = ((mode % 3) + 3) % 3;
+  applyScaleClasses();
   const b = document.getElementById('btnScale');
   if (scaleMode === 0) {
     b.textContent = '比例：完整满屏';
-    toast('等比拉满窗口（不裁切内容）');
+    if (!silent) toast('等比拉满窗口（不裁切内容）');
   } else if (scaleMode === 1) {
-    canvas.classList.add('mode-cover');
     b.textContent = '比例：零黑边铺满';
-    toast('已铺满整个屏幕（零黑边）');
+    if (!silent) toast('已铺满整个屏幕（零黑边）');
   } else {
-    canvas.classList.add('mode-fill');
     b.textContent = '比例：全屏拉伸';
-    toast('已全屏拉伸铺满');
+    if (!silent) toast('已全屏拉伸铺满');
   }
+  pushDisplayStateToPad();
 }
 
-// ---- WebCodecs 极速零积压 H.264 硬件解码 ----
+function cycleScaleMode() {
+  setScaleMode(scaleMode + 1, false);
+}
+
+// ---- WebCodecs 零撕裂 H.264 硬件解码（严禁丢弃中间 P 帧破坏参考链！） ----
 let ws = null, decoder = null, cachedConfig = null, gotKeyframe = false;
-let fpsCount = 0, curW = 0, curH = 0, idleTimer = null;
+let fpsCount = 0, curW = 0, curH = 0, idleTimer = null, lastSyncReqAt = 0;
 
 function toast(msg) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.classList.add('show');
   clearTimeout(window._t);
-  window._t = setTimeout(() => el.classList.remove('show'), 2000);
+  window._t = setTimeout(() => el.classList.remove('show'), 1800);
 }
 
 function wakeHud() {
   hudEl.classList.remove('idle');
   clearTimeout(idleTimer);
   if (waitingEl.classList.contains('hidden')) {
-    idleTimer = setTimeout(() => hudEl.classList.add('idle'), 2200);
+    idleTimer = setTimeout(() => hudEl.classList.add('idle'), 2000);
   }
 }
 window.addEventListener('mousemove', wakeHud);
 window.addEventListener('click', wakeHud);
 document.getElementById('stage').addEventListener('dblclick', toggleFullscreen);
+document.addEventListener('fullscreenchange', pushDisplayStateToPad);
 
 function toggleFullscreen() {
   if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
@@ -330,7 +389,7 @@ function toggleFullscreen() {
 
 setInterval(() => {
   if (curW > 0) {
-    const modeTag = gl ? 'WebGL2 CAS' : '2D';
+    const modeTag = sharpEnabled ? 'WebGL2 CAS' : 'GPU 原画';
     metaText.textContent = `${curW}×${curH} · ${fpsCount} FPS · ${modeTag}`;
   }
   fpsCount = 0;
@@ -358,16 +417,7 @@ function initDecoder(codecStr) {
   gotKeyframe = false;
   decoder = new VideoDecoder({
     output: (frame) => {
-      // 同步零排队立即 GPU 上屏并释放，干掉 rAF 16.6ms 延迟
-      renderVideoFrame(frame);
-      frame.close();
-      fpsCount++;
-      if (!waitingEl.classList.contains('hidden')) {
-        waitingEl.classList.add('hidden');
-        stDot.classList.add('live');
-        stText.textContent = 'LIVE · ULTRA HD';
-        wakeHud();
-      }
+      scheduleFrameRender(frame);
     },
     error: (err) => {
       console.error('VideoDecoder error:', err);
@@ -408,12 +458,22 @@ function handleBinaryPacket(buf) {
     const view = new DataView(buf);
     const ptsUs = view.getUint32(2, false) * 4294967296 + view.getUint32(6, false);
     const nal = bytes.subarray(10);
+
+    // 仅在极端严重积压(>6帧)时整段重置等下一个干净关键帧，绝对禁止单独丢弃中间 P 帧导致花屏撕裂！
+    if (decoder.decodeQueueSize > 6 && !isKey) {
+      gotKeyframe = false;
+      const now = Date.now();
+      if (now - lastSyncReqAt > 500) {
+        lastSyncReqAt = now;
+        requestSync();
+      }
+      return;
+    }
+
     if (!gotKeyframe) {
       if (!isKey) return;
       gotKeyframe = true;
     }
-    // 极限低延迟防积压：队列超过 1 帧直接跳过中间增量帧，永远追最新画面
-    if (decoder.decodeQueueSize > 1 && !isKey) return;
     const chunkData = (isKey && cachedConfig) ? concatBytes(cachedConfig, nal) : nal;
     try {
       decoder.decode(new EncodedVideoChunk({
@@ -432,11 +492,31 @@ function requestSync() {
   if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'req_keyframe' }));
 }
 
+function handleRemoteCmd(msg) {
+  const cmd = msg.cmd || '';
+  if (cmd === 'fullscreen') {
+    toggleFullscreen();
+    toast('已响应 Pad 遥控：切换全屏');
+  } else if (cmd === 'scale') {
+    if (typeof msg.value === 'number') setScaleMode(msg.value, false);
+    else cycleScaleMode();
+  } else if (cmd === 'sharp') {
+    if (typeof msg.value === 'boolean') setSharp(msg.value, false);
+    else toggleSharp();
+  } else if (cmd === 'sync') {
+    requestSync();
+    toast('已响应 Pad 遥控：刷新画面');
+  }
+}
+
 function connectViewWS() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   ws = new WebSocket(`${proto}://${location.host}/ws/view?token=${encodeURIComponent(TOKEN)}`);
   ws.binaryType = 'arraybuffer';
-  ws.onopen = () => requestSync();
+  ws.onopen = () => {
+    requestSync();
+    pushDisplayStateToPad();
+  };
   ws.onclose = () => {
     stDot.classList.remove('live');
     stText.textContent = '重连中...';
@@ -456,6 +536,8 @@ function connectViewWS() {
         } else if (msg.type === 'file_received') {
           toast('收到来自 Pad 的文件：' + msg.name);
           if (document.getElementById('drawer').classList.contains('open')) loadInbox();
+        } else if (msg.type === 'remote_cmd') {
+          handleRemoteCmd(msg);
         }
       } catch (_) {}
     }

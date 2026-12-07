@@ -55,6 +55,23 @@ func OpenBrowser(url string) {
 	_ = exec.Command("xdg-open", url).Start()
 }
 
+// ToggleFullscreen 通过系统级快捷键切换当前讲台大屏窗口的全屏状态（绕开浏览器非手势限制）。
+func ToggleFullscreen() {
+	if runtime.GOOS == "windows" {
+		// 对前台 Edge/Chrome --app 窗口发送 F11 切换真·无边框全屏（静默无弹窗）
+		cmd := exec.Command("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
+			"$ws = New-Object -ComObject WScript.Shell; $ws.SendKeys('{F11}')")
+		_ = cmd.Start()
+		return
+	}
+	if runtime.GOOS == "darwin" {
+		// macOS Chrome/Edge/Safari 通用系统全屏快捷键 Control+Command+F
+		cmd := exec.Command("osascript", "-e",
+			`tell application "System Events" to keystroke "f" using {control down, command down}`)
+		_ = cmd.Start()
+	}
+}
+
 // ReadClipboard 读取本机剪贴板文本（跨平台无 CGO）。
 func ReadClipboard() (string, error) {
 	if runtime.GOOS == "darwin" {
