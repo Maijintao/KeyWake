@@ -113,6 +113,11 @@ public final class WsClient {
         sendFrame(0x2, data, off, len);
     }
 
+    public void sendText(String text) throws IOException {
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        sendFrame(0x1, bytes, 0, bytes.length);
+    }
+
     private void sendFrame(int opcode, byte[] data, int off, int len) throws IOException {
         if (!connected) throw new IOException("not connected");
         synchronized (writeLock) {

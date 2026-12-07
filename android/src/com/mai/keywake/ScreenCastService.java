@@ -8,7 +8,6 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
-import android.content.res.Configuration;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.MediaCodec;
@@ -23,14 +22,19 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.util.DisplayMetrics;
+import android.view.Display;
 import android.view.Surface;
 import android.view.WindowManager;
+import android.widget.Toast;
 import java.nio.ByteBuffer;
+import org.json.JSONObject;
 
 /**
- * KeyWake v0.3.1 骁龙硬件 H.264 60fps 零拷贝投屏服务：
- * - 修复 Android 14/15/16 横竖屏旋转闪断：复用同一个 VirtualDisplay，仅 resize + setSurface，零断开！
- * - 内置后台常驻认主监听 + 断线自动重连：切到小红书/PPT 后台也能无缝重连当前在线 U 盘电脑。
+ * KeyWake v0.4 工业级 60FPS H.264 硬件投屏服务：
+ * 1. 严格 HELLO <-> WELCOME 握手（2.5s 无确认立刻判定失败并报错，绝不自嗨）；
+ * 2. 每 1.5s 双向 PING <-> PONG 心跳 + 实时回传电脑端实收 FPS 与延迟（4s 无回执自动判定断开）；
+ * 3. 全局单实例信标中心：一旦检测到新插入 U 盘的电脑（新 session_id），立刻切断旧连接秒切新电脑；
+ * 4. DisplayManager.DisplayListener 精准监听旋屏，复用同一个 VirtualDisplay 做原地 resize，Android 16 永不断开！
  */
 public class ScreenCastService extends Service {
 
@@ -45,10 +49,12 @@ public class ScreenCastService extends Service {
 
     private static volatile boolean sRunning = false;
     private static volatile boolean sUltraMode = true;
+    private static volatile boolean sHandshakeOk = false;
     private static volatile String sStatusLine = "未启动投屏";
     private static volatile String sConnectedIp = "";
     private static volatile int sConnectedPort = KeyIdentity.DEFAULT_SERVICE_PORT;
     private static volatile String sConnectedHost = "";
+    private static volatile String sConnectedSessionId = "";
     private static volatile int sEncW = 0, sEncH = 0;
 
     private MediaProjection mediaProjection;
@@ -56,20 +62,64 @@ public class ScreenCastService extends Service {
     private MediaCodec codec;
     private Surface inputSurface;
     private WsClient wsClient;
-    private BeaconListener bgBeaconListener;
     private Thread encodeThread;
+    private Thread heartbeatThread;
     private volatile boolean encoding;
     private volatile boolean connecting;
-    private int lastOrientation = Configuration.ORIENTATION_UNDEFINED;
+    private volatile long lastPongAt = 0L;
+    private volatile long lastRxFps = 0L;
+    private volatile long lastRttMs = 0L;
+    private volatile int lastViewers = 0;
+    private volatile int lastRawW = 0, lastRawH = 0;
+
+    private DisplayManager displayManager;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Object pipelineLock = new Object();
 
     private String targetIp = "";
     private int targetPort = KeyIdentity.DEFAULT_SERVICE_PORT;
     private String targetHost = "";
+    private String targetSessionId = "";
     private volatile byte[] lastConfigPacket = null;
 
+    private final BeaconListener.Callback beaconCallback = host -> {
+        if (!sRunning || mediaProjection == null) return;
+        WsClient c = wsClient;
+        boolean needConnect = (c == null || !c.isConnected() || !sHandshakeOk);
+        // 一旦 U 盘插到新电脑（session_id 变化且更新），立刻主动切过去！
+        boolean newerSession = !host.sessionId.isEmpty()
+                && !host.sessionId.equals(sConnectedSessionId)
+                && !host.sessionId.equals(targetSessionId);
+        if ((needConnect || newerSession) && !connecting) {
+            connectToHost(host.ip, host.port, host.host, host.sessionId);
+        }
+    };
+
+    private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
+        @Override public void onDisplayAdded(int displayId) {}
+        @Override public void onDisplayRemoved(int displayId) {}
+        @Override
+        public void onDisplayChanged(int displayId) {
+            if (displayId != Display.DEFAULT_DISPLAY || !sRunning || mediaProjection == null) return;
+            mainHandler.removeCallbacks(rotateCheckTask);
+            mainHandler.postDelayed(rotateCheckTask, 220L);
+        }
+    };
+
+    private final Runnable rotateCheckTask = () -> {
+        if (!sRunning || mediaProjection == null) return;
+        int[] wh = readRealScreenSize();
+        if (wh[0] > 0 && wh[1] > 0 && (wh[0] != lastRawW || wh[1] != lastRawH)) {
+            reconfigureEncoderInPlace();
+            if (sHandshakeOk) {
+                updateState("● 旋屏已适配 → " + targetHost + " (" + sEncW + "×" + sEncH + ")",
+                        targetIp, targetPort, targetHost, targetSessionId);
+            }
+        }
+    };
+
     public static boolean isRunning() { return sRunning; }
+    public static boolean isHandshakeOk() { return sHandshakeOk; }
     public static boolean isUltraMode() { return sUltraMode; }
     public static void setUltraMode(boolean ultra) { sUltraMode = ultra; }
     public static String getStatusLine() { return sStatusLine; }
@@ -77,27 +127,20 @@ public class ScreenCastService extends Service {
     public static int getConnectedPort() { return sConnectedPort; }
     public static String getConnectedHost() { return sConnectedHost; }
 
-    @Override
-    public IBinder onBind(Intent intent) {
-        return null;
-    }
+    @Override public IBinder onBind(Intent intent) { return null; }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null) return START_NOT_STICKY;
         String act = intent.getAction();
         if (ACTION_STOP.equals(act)) {
-            stopAllAndFinish();
+            stopAllAndFinish("已手动停止本次演讲投屏");
             return START_NOT_STICKY;
         }
         if (ACTION_SWITCH_QUALITY.equals(act)) {
             if (sRunning && mediaProjection != null) {
                 reconfigureEncoderInPlace();
-                if (!sConnectedIp.isEmpty()) {
-                    updateState("● 正在 60FPS " + (sUltraMode ? "原生 3K 超清" : "极速 1.6K")
-                            + " → " + targetHost + " (" + sEncW + "×" + sEncH + ")",
-                            targetIp, targetPort, targetHost);
-                }
+                refreshLiveStatusLine();
             }
             return START_STICKY;
         }
@@ -105,143 +148,243 @@ public class ScreenCastService extends Service {
             String ip = intent.getStringExtra("ip");
             int port = intent.getIntExtra("port", KeyIdentity.DEFAULT_SERVICE_PORT);
             String host = intent.getStringExtra("host");
+            String sid = intent.getStringExtra("session_id");
             if (ip != null && !ip.isEmpty() && mediaProjection != null) {
-                connectToHost(ip, port, host);
+                connectToHost(ip, port, host, sid == null ? "" : sid);
             }
             return START_STICKY;
         }
         if (ACTION_START.equals(act)) {
             int resultCode = intent.getIntExtra("result_code", 0);
             Intent resultData = intent.getParcelableExtra("result_data");
-            targetIp = intent.getStringExtra("ip");
-            targetPort = intent.getIntExtra("port", KeyIdentity.DEFAULT_SERVICE_PORT);
-            targetHost = intent.getStringExtra("host");
-            if (targetIp == null) targetIp = "";
-            if (targetHost == null) targetHost = targetIp;
+            String reqIp = intent.getStringExtra("ip");
+            int reqPort = intent.getIntExtra("port", KeyIdentity.DEFAULT_SERVICE_PORT);
+            String reqHost = intent.getStringExtra("host");
+            String reqSid = intent.getStringExtra("session_id");
 
-            startForegroundCompat("KeyWake 60FPS 硬件投屏待命中...");
+            startForegroundCompat("KeyWake 正在初始化 60FPS 硬件投屏...");
 
             try {
                 MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
                 mediaProjection = mpm.getMediaProjection(resultCode, resultData);
                 if (mediaProjection == null) {
-                    updateState("录屏授权失败", "", targetPort, "");
-                    stopSelf();
+                    toastUi("录屏授权失效，请重新点击投屏");
+                    stopAllAndFinish("录屏授权失败");
                     return START_NOT_STICKY;
                 }
                 mediaProjection.registerCallback(new MediaProjection.Callback() {
                     @Override
                     public void onStop() {
-                        stopAllAndFinish();
+                        stopAllAndFinish("系统已终止投屏会话");
                     }
                 }, mainHandler);
 
-                sRunning = true;
-                lastOrientation = getResources().getConfiguration().orientation;
-                reconfigureEncoderInPlace();
-                startBackgroundBeaconWatcher();
+                displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+                if (displayManager != null) {
+                    displayManager.registerDisplayListener(displayListener, mainHandler);
+                }
 
-                if (!targetIp.isEmpty()) {
-                    connectToHost(targetIp, targetPort, targetHost);
+                sRunning = true;
+                sHandshakeOk = false;
+                reconfigureEncoderInPlace();
+                BeaconListener.addListener(this, beaconCallback);
+                startHeartbeatLoop();
+
+                // 优先连最新插 U 盘的实时主机（永不连旧缓存！）
+                BeaconListener.DiscoveredHost latest = BeaconListener.getLatestHost();
+                if (reqIp != null && !reqIp.isEmpty()) {
+                    connectToHost(reqIp, reqPort, reqHost, reqSid == null ? "" : reqSid);
+                } else if (latest != null) {
+                    connectToHost(latest.ip, latest.port, latest.host, latest.sessionId);
                 } else {
-                    updateState("硬件编码就绪 · 插入 U 盘即自动绑定本次演讲...", "", targetPort, "");
+                    updateState("硬件编码就绪 · 插入 KeyWake U 盘即自动握手绑定...", "", reqPort, "", "");
                 }
             } catch (Exception e) {
-                updateState("启动失败：" + e.getMessage(), "", targetPort, "");
-                stopAllAndFinish();
+                toastUi("启动硬件投屏失败：" + e.getMessage());
+                stopAllAndFinish("启动失败：" + e.getMessage());
             }
         }
         return START_STICKY;
     }
 
-    /** 后台持续监听 U 盘信标：即使切去小红书/PPT 断线后也能自动重连当前在线电脑 */
-    private void startBackgroundBeaconWatcher() {
-        if (bgBeaconListener != null) return;
-        bgBeaconListener = new BeaconListener(this, host -> {
-            if (!sRunning || mediaProjection == null) return;
-            WsClient c = wsClient;
-            if ((c == null || !c.isConnected()) && !connecting) {
-                connectToHost(host.ip, host.port, host.host);
-            }
-        });
-        bgBeaconListener.start();
-    }
-
-    @Override
-    public void onConfigurationChanged(Configuration newConfig) {
-        super.onConfigurationChanged(newConfig);
-        if (!sRunning || mediaProjection == null) return;
-        if (newConfig.orientation != lastOrientation) {
-            lastOrientation = newConfig.orientation;
-            // 复用同一个 VirtualDisplay 做原地 resize + setSurface，Android 14/15/16 绝不断开！
-            mainHandler.postDelayed(() -> {
-                if (!sRunning || mediaProjection == null) return;
-                reconfigureEncoderInPlace();
-                if (!sConnectedIp.isEmpty()) {
-                    updateState("● 已自适应旋屏 → " + targetHost + " (" + sEncW + "×" + sEncH + ")",
-                            targetIp, targetPort, targetHost);
-                }
-            }, 180L);
-        }
-    }
-
-    private void connectToHost(String ip, int port, String hostName) {
+    private void connectToHost(String ip, int port, String hostName, String sessionId) {
         if (connecting) return;
         connecting = true;
         targetIp = ip;
         targetPort = port;
         targetHost = (hostName == null || hostName.isEmpty()) ? ip : hostName;
+        targetSessionId = sessionId == null ? "" : sessionId;
+
         new Thread(() -> {
             try {
+                sHandshakeOk = false;
                 if (wsClient != null) {
-                    wsClient.close("switch host");
+                    wsClient.close("switch session");
                     wsClient = null;
                 }
                 KeyIdentity id = KeyIdentity.load(this);
                 String path = "/ws/ingest?token=" + Uri.encode(id.sessionToken());
-                updateState("正在高速直连 " + targetHost + " (" + targetIp + ")...", "", targetPort, targetHost);
+                updateState("正在与 " + targetHost + " (" + targetIp + ":" + targetPort + ") 握手验证...",
+                        "", targetPort, targetHost, "");
+
+                final Object handshakeLatch = new Object();
+                final boolean[] gotWelcome = {false};
+
                 WsClient client = new WsClient(targetIp, targetPort, path, new WsClient.Listener() {
                     @Override
                     public void onTextMessage(String text) {
-                        if (text != null && text.contains("req_keyframe")) {
-                            requestSyncFrame();
+                        if (text == null || text.isEmpty()) return;
+                        try {
+                            JSONObject obj = new JSONObject(text);
+                            String type = obj.optString("type", "");
+                            if ("welcome".equals(type)) {
+                                String sid = obj.optString("session_id", targetSessionId);
+                                String hn = obj.optString("host", targetHost);
+                                lastViewers = obj.optInt("viewers", 0);
+                                lastPongAt = System.currentTimeMillis();
+                                sHandshakeOk = true;
+                                targetHost = hn;
+                                targetSessionId = sid;
+                                synchronized (handshakeLatch) {
+                                    gotWelcome[0] = true;
+                                    handshakeLatch.notifyAll();
+                                }
+                                refreshLiveStatusLine();
+                            } else if ("pong".equals(type)) {
+                                long sentTs = obj.optLong("ts", 0L);
+                                lastPongAt = System.currentTimeMillis();
+                                if (sentTs > 0) lastRttMs = Math.max(1L, lastPongAt - sentTs);
+                                lastRxFps = obj.optLong("rx_fps", 0L);
+                                lastViewers = obj.optInt("viewers", 0);
+                                refreshLiveStatusLine();
+                            } else if ("req_keyframe".equals(type)) {
+                                requestSyncFrame();
+                            }
+                        } catch (Exception ignored) {
                         }
                     }
 
                     @Override
                     public void onClosed(String reason) {
+                        boolean wasOk = sHandshakeOk;
+                        sHandshakeOk = false;
+                        sConnectedIp = "";
+                        sConnectedSessionId = "";
                         if (sRunning) {
-                            updateState("演讲电脑已断开 · 自动监听 U 盘重连中...", "", targetPort, "");
+                            updateState("✕ 与 " + targetHost + " 连接已断开（" + reason + "），等待 U 盘重新接入...",
+                                    "", targetPort, "", "");
+                            if (wasOk) {
+                                toastUi("演讲电脑已断开，等待新 U 盘插入");
+                            }
                         }
                     }
                 });
+
                 client.connect();
+                // 主动发 HELLO 并严格等待 2.5 秒 WELCOME 握手确认（彻底告别失败还在自嗨！）
+                String hello = "{\"type\":\"hello\",\"key_id\":\"" + id.keyId
+                        + "\",\"w\":" + sEncW + ",\"h\":" + sEncH + "}";
+                client.sendText(hello);
+
+                synchronized (handshakeLatch) {
+                    if (!gotWelcome[0]) {
+                        handshakeLatch.wait(2500L);
+                    }
+                }
+                if (!gotWelcome[0] || !client.isConnected()) {
+                    client.close("handshake timeout");
+                    updateState("✕ 握手超时：" + targetHost + " 未响应 KeyWake v0.4 协议，已退出连接",
+                            "", targetPort, "", "");
+                    toastUi("投屏握手失败：" + targetHost + " 无响应");
+                    return;
+                }
+
                 wsClient = client;
-                updateState("● 正在 60FPS " + (sUltraMode ? "原生 3K" : "极速 1.6K")
-                        + " 投屏 → " + targetHost + " (" + sEncW + "×" + sEncH + ")",
-                        targetIp, targetPort, targetHost);
-                startForegroundCompat("正在 60FPS 投屏 → " + targetHost);
+                sConnectedIp = targetIp;
+                sConnectedPort = targetPort;
+                sConnectedHost = targetHost;
+                sConnectedSessionId = targetSessionId;
+                lastPongAt = System.currentTimeMillis();
+
+                // 握手确认通过后再推送 SPS/PPS 与强制关键帧
                 byte[] cfg = lastConfigPacket;
                 if (cfg != null) {
                     try { client.sendBinary(cfg, 0, cfg.length); } catch (Exception ignored) {}
                 }
                 requestSyncFrame();
+                refreshLiveStatusLine();
+                startForegroundCompat("已握手投屏 → " + targetHost);
+                toastUi("握手成功！已接管 " + targetHost + " 大屏");
             } catch (Exception e) {
-                updateState("连接 " + targetIp + ":" + targetPort + " 失败（" + e.getMessage() + "），等待重连...",
-                        "", targetPort, "");
+                sHandshakeOk = false;
+                updateState("✕ 连接失败 (" + targetIp + ":" + targetPort + ")：" + e.getMessage(),
+                        "", targetPort, "", "");
+                toastUi("连接失败：" + e.getMessage());
             } finally {
                 connecting = false;
             }
-        }, "KeyWake-ConnectHost").start();
+        }, "KeyWake-HandshakeConnect").start();
     }
 
-    /**
-     * 核心：原地重建 MediaCodec 并复用同一个 VirtualDisplay (resize + setSurface)，
-     * 避免 Android 14+ 重复调用 createVirtualDisplay 导致 MediaProjection 被系统强杀断开。
-     */
+    /** 双向心跳守护线程：每 1.5s 发 PING，连续 4.5s 收不到电脑 PONG 立刻判定掉线断开，绝不自嗨！ */
+    private void startHeartbeatLoop() {
+        heartbeatThread = new Thread(() -> {
+            int zeroFpsStreak = 0;
+            while (sRunning) {
+                try { Thread.sleep(1500L); } catch (InterruptedException e) { break; }
+                WsClient c = wsClient;
+                if (c == null || !c.isConnected() || !sHandshakeOk) {
+                    zeroFpsStreak = 0;
+                    continue;
+                }
+                long now = System.currentTimeMillis();
+                if (lastPongAt > 0 && now - lastPongAt > 4500L) {
+                    c.close("heartbeat timeout");
+                    wsClient = null;
+                    sHandshakeOk = false;
+                    updateState("✕ 心跳超时（电脑已关窗或拔盘），已自动断开", "", targetPort, "", "");
+                    toastUi("电脑端无响应，已自动断开投屏");
+                    continue;
+                }
+                try {
+                    c.sendText("{\"type\":\"ping\",\"ts\":" + now + "}");
+                } catch (Exception e) {
+                    c.close("ping write failed");
+                    wsClient = null;
+                    sHandshakeOk = false;
+                }
+                // 画面持续推送但编码线程异常停摆检测
+                if (!encoding) {
+                    zeroFpsStreak++;
+                    if (zeroFpsStreak >= 2) {
+                        reconfigureEncoderInPlace();
+                        zeroFpsStreak = 0;
+                    }
+                } else {
+                    zeroFpsStreak = 0;
+                }
+            }
+        }, "KeyWake-Heartbeat");
+        heartbeatThread.start();
+    }
+
+    private void refreshLiveStatusLine() {
+        if (!sHandshakeOk) return;
+        String viewerTip = lastViewers > 0 ? ("电脑大屏实收 " + lastRxFps + " FPS") : "等待电脑大屏窗口";
+        String rttTip = lastRttMs > 0 ? (" · 延迟 " + lastRttMs + "ms") : "";
+        updateState("● 已握手 → " + targetHost + " (" + sEncW + "×" + sEncH + ") · " + viewerTip + rttTip,
+                targetIp, targetPort, targetHost, targetSessionId);
+    }
+
+    private int[] readRealScreenSize() {
+        WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+        DisplayMetrics dm = new DisplayMetrics();
+        wm.getDefaultDisplay().getRealMetrics(dm);
+        return new int[]{dm.widthPixels, dm.heightPixels, dm.densityDpi};
+    }
+
     private void reconfigureEncoderInPlace() {
         synchronized (pipelineLock) {
-            // 1. 先停掉旧编码器与旧 Surface（但绝不释放 virtualDisplay！）
             encoding = false;
             try { if (encodeThread != null) encodeThread.join(450); } catch (Exception ignored) {}
             encodeThread = null;
@@ -253,13 +396,10 @@ public class ScreenCastService extends Service {
             try { if (inputSurface != null) inputSurface.release(); } catch (Exception ignored) {}
             inputSurface = null;
 
-            // 2. 读取旋转后的真实屏幕宽高并 16 字节对齐
-            WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
-            DisplayMetrics dm = new DisplayMetrics();
-            wm.getDefaultDisplay().getRealMetrics(dm);
-            int rawW = dm.widthPixels;
-            int rawH = dm.heightPixels;
-            int dpi = dm.densityDpi;
+            int[] dm = readRealScreenSize();
+            int rawW = dm[0], rawH = dm[1], dpi = dm[2];
+            lastRawW = rawW;
+            lastRawH = rawH;
 
             int maxEdge = sUltraMode ? 2560 : 1680;
             int bitrate = sUltraMode ? 24_000_000 : 12_000_000;
@@ -289,7 +429,6 @@ public class ScreenCastService extends Service {
                             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                             inputSurface, null, null);
                 } else {
-                    // 原地热切换尺寸与输出 Surface，MediaProjection 100% 不断开！
                     virtualDisplay.resize(encW, encH, dpi);
                     virtualDisplay.setSurface(inputSurface);
                 }
@@ -298,7 +437,8 @@ public class ScreenCastService extends Service {
                 encodeThread = new Thread(() -> encodeLoop(encW, encH), "KeyWake-H264Encoder");
                 encodeThread.start();
             } catch (Exception e) {
-                updateState("编码器重建失败：" + e.getMessage(), "", targetPort, "");
+                updateState("✕ 硬件编码器异常：" + e.getMessage(), "", targetPort, "", "");
+                toastUi("硬件编码异常：" + e.getMessage());
             }
         }
     }
@@ -310,14 +450,10 @@ public class ScreenCastService extends Service {
         fmt.setInteger(MediaFormat.KEY_FRAME_RATE, 60);
         fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
         fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
-        if (Build.VERSION.SDK_INT >= 29) {
-            fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
-        }
-        if (Build.VERSION.SDK_INT >= 30) {
-            fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
-        }
+        if (Build.VERSION.SDK_INT >= 29) fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
+        if (Build.VERSION.SDK_INT >= 30) fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
         fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, 60);
-        fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 1_000_000L);
+        fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 500_000L);
         if (highProfile) {
             fmt.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh);
             fmt.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel51);
@@ -356,7 +492,7 @@ public class ScreenCastService extends Service {
                         outBuf.get(pkt, 5, info.size);
                         lastConfigPacket = pkt;
                         WsClient c = wsClient;
-                        if (c != null && c.isConnected()) {
+                        if (c != null && c.isConnected() && sHandshakeOk) {
                             try { c.sendBinary(pkt, 0, pkt.length); } catch (Exception ignored) {}
                         }
                     } else {
@@ -370,20 +506,17 @@ public class ScreenCastService extends Service {
                         }
                         outBuf.get(sendBuf, 10, info.size);
                         WsClient c = wsClient;
-                        if (c != null && c.isConnected()) {
+                        if (c != null && c.isConnected() && sHandshakeOk) {
                             try {
                                 c.sendBinary(sendBuf, 0, total);
                             } catch (Exception e) {
-                                c.close("send error");
+                                c.close("write failed");
                             }
                         }
                     }
                 }
             } finally {
-                try {
-                    codec.releaseOutputBuffer(outIdx, false);
-                } catch (Exception ignored) {
-                }
+                try { codec.releaseOutputBuffer(outIdx, false); } catch (Exception ignored) {}
             }
         }
     }
@@ -399,11 +532,17 @@ public class ScreenCastService extends Service {
         }
     }
 
-    private void stopAllAndFinish() {
+    private void stopAllAndFinish(String reason) {
         sRunning = false;
-        if (bgBeaconListener != null) {
-            bgBeaconListener.stop();
-            bgBeaconListener = null;
+        sHandshakeOk = false;
+        BeaconListener.removeListener(beaconCallback);
+        if (displayManager != null) {
+            try { displayManager.unregisterDisplayListener(displayListener); } catch (Exception ignored) {}
+            displayManager = null;
+        }
+        if (heartbeatThread != null) {
+            heartbeatThread.interrupt();
+            heartbeatThread = null;
         }
         synchronized (pipelineLock) {
             encoding = false;
@@ -422,7 +561,7 @@ public class ScreenCastService extends Service {
         }
         try { if (mediaProjection != null) mediaProjection.stop(); } catch (Exception ignored) {}
         mediaProjection = null;
-        updateState("投屏已停止", "", targetPort, "");
+        updateState(reason, "", targetPort, "", "");
         stopForeground(true);
         stopSelf();
     }
@@ -438,7 +577,7 @@ public class ScreenCastService extends Service {
         PendingIntent pi = PendingIntent.getActivity(this, 1, openIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification notif = new Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("KeyWake · 60FPS 硬件投屏")
+                .setContentTitle("KeyWake v0.4 · 硬件投屏")
                 .setContentText(text)
                 .setSmallIcon(android.R.drawable.ic_menu_share)
                 .setContentIntent(pi)
@@ -451,14 +590,19 @@ public class ScreenCastService extends Service {
         }
     }
 
-    private void updateState(String line, String ip, int port, String host) {
+    private void updateState(String line, String ip, int port, String host, String sid) {
         sStatusLine = line;
         sConnectedIp = ip == null ? "" : ip;
         sConnectedPort = port;
         sConnectedHost = host == null ? "" : host;
+        sConnectedSessionId = sid == null ? "" : sid;
         Intent i = new Intent(ACTION_STATE_CHANGED);
         i.setPackage(getPackageName());
         sendBroadcast(i);
+    }
+
+    private void toastUi(String msg) {
+        mainHandler.post(() -> Toast.makeText(getApplicationContext(), msg, Toast.LENGTH_SHORT).show());
     }
 
     private static int align16(int v) {
@@ -467,7 +611,7 @@ public class ScreenCastService extends Service {
 
     @Override
     public void onDestroy() {
-        stopAllAndFinish();
+        stopAllAndFinish("投屏已停止");
         super.onDestroy();
     }
 }

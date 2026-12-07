@@ -15,14 +15,15 @@ import (
 
 // Beacon 是电脑端向局域网广播的签名认主信标。
 type Beacon struct {
-	Version int      `json:"v"`
-	KeyID   string   `json:"key_id"`
-	Host    string   `json:"host"`
-	OS      string   `json:"os"`
-	IPs     []string `json:"ips"`
-	Port    int      `json:"port"`
-	TS      int64    `json:"ts"`
-	Sig     string   `json:"sig"`
+	Version   int      `json:"v"`
+	KeyID     string   `json:"key_id"`
+	SessionID string   `json:"session_id"`
+	Host      string   `json:"host"`
+	OS        string   `json:"os"`
+	IPs       []string `json:"ips"`
+	Port      int      `json:"port"`
+	TS        int64    `json:"ts"`
+	Sig       string   `json:"sig"`
 }
 
 // LocalIPv4List 枚举当前机器所有活跃的非回环局域网 IPv4 地址（优先 Wi-Fi/以太网内网段）。
@@ -127,8 +128,8 @@ func broadcastTargets(port int) []*net.UDPAddr {
 	return targets
 }
 
-// StartBroadcaster 持续广播携带 HMAC 签名的认主信标，直到 ctx 取消。
-func StartBroadcaster(ctx context.Context, cfg *identity.KeyConfig) {
+// StartBroadcaster 持续广播携带本次启动唯一 session_id 与 HMAC 签名的认主信标。
+func StartBroadcaster(ctx context.Context, cfg *identity.KeyConfig, sessionID string) {
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
 	if err != nil {
 		return
@@ -147,14 +148,15 @@ func StartBroadcaster(ctx context.Context, cfg *identity.KeyConfig) {
 		}
 		ts := time.Now().Unix()
 		b := Beacon{
-			Version: 1,
-			KeyID:   cfg.KeyID,
-			Host:    hostname,
-			OS:      runtime.GOOS,
-			IPs:     ips,
-			Port:    cfg.Port,
-			TS:      ts,
-			Sig:     cfg.SignBeacon(ts, cfg.Port),
+			Version:   1,
+			KeyID:     cfg.KeyID,
+			SessionID: sessionID,
+			Host:      hostname,
+			OS:        runtime.GOOS,
+			IPs:       ips,
+			Port:      cfg.Port,
+			TS:        ts,
+			Sig:       cfg.SignBeacon(ts, cfg.Port),
 		}
 		raw, err := json.Marshal(b)
 		if err != nil {

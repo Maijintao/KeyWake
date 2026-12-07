@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -14,6 +16,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -32,12 +35,29 @@ type streamHub struct {
 	viewers      map[*ws.Conn]bool
 	cachedConfig []byte // 最新 [0x10][w][h][SPS+PPS]
 	cachedKey    []byte // 最新 [0x11][flags][pts][IDR]
+	rxFrames     atomic.Int64
+	lastFps      atomic.Int64
 }
 
 func newStreamHub() *streamHub {
-	return &streamHub{
+	h := &streamHub{
 		viewers: make(map[*ws.Conn]bool),
 	}
+	go func() {
+		tk := time.NewTicker(time.Second)
+		defer tk.Stop()
+		for range tk.C {
+			n := h.rxFrames.Swap(0)
+			h.lastFps.Store(n)
+		}
+	}()
+	return h
+}
+
+func (h *streamHub) viewerCount() int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return len(h.viewers)
 }
 
 func (h *streamHub) setPad(c *ws.Conn) {
@@ -110,8 +130,11 @@ func (h *streamHub) broadcastBinary(pkt []byte) {
 	if pkt[0] == 0x10 {
 		h.cachedConfig = append([]byte(nil), pkt...)
 		h.cachedKey = nil
-	} else if pkt[0] == 0x11 && (pkt[1]&1) != 0 {
-		h.cachedKey = append([]byte(nil), pkt...)
+	} else if pkt[0] == 0x11 {
+		h.rxFrames.Add(1)
+		if (pkt[1] & 1) != 0 {
+			h.cachedKey = append([]byte(nil), pkt...)
+		}
 	}
 	viewers := h.snapshotViewersLocked()
 	h.mu.Unlock()
@@ -187,8 +210,13 @@ func main() {
 		log.Fatalf("[KeyWake] 端口 %d-%d 均被占用，无法启动服务", basePort, basePort+14)
 	}
 
-	// 1. 启动局域网签名信标广播（携带实际绑定成功的端口）
-	go discovery.StartBroadcaster(ctx, cfg)
+	// 为本次 U 盘插入启动生成唯一演讲会话 ID（插新电脑即刷新，Pad 凭此秒切最新电脑）
+	rnd := make([]byte, 3)
+	_, _ = rand.Read(rnd)
+	sessionID := fmt.Sprintf("S-%d-%s", time.Now().Unix(), strings.ToUpper(hex.EncodeToString(rnd)))
+
+	// 1. 启动局域网签名信标广播（携带唯一 sessionID 与实际绑定端口）
+	go discovery.StartBroadcaster(ctx, cfg, sessionID)
 
 	hub := newStreamHub()
 	fsHandler := &transfer.Handler{USBRoot: usbRoot}
@@ -239,7 +267,7 @@ func main() {
 		})
 	}))
 
-	// Pad 推流入口：接收 OPPO Pad Mini 硬件编码的 H.264 60fps 二进制流
+	// Pad 推流入口：严格 HELLO/WELCOME 握手 + 实时 PING/PONG 帧率回执 + 60FPS H.264 转发
 	mux.HandleFunc("/ws/ingest", auth(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := ws.Upgrade(w, r)
 		if err != nil {
@@ -249,7 +277,20 @@ func main() {
 		defer conn.Close()
 		hub.setPad(conn)
 		defer hub.clearPad(conn)
-		log.Printf("[KeyWake] ● OPPO Pad Mini 已自动认主并开始 60FPS H.264 投屏: %s", r.RemoteAddr)
+
+		hostName, _ := os.Hostname()
+		if hostName == "" {
+			hostName = "KeyWake-PC"
+		}
+		// 立即发送 WELCOME 握手确认帧，携带本次 session_id 与当前大屏窗口数
+		welcome, _ := json.Marshal(map[string]any{
+			"type":       "welcome",
+			"session_id": sessionID,
+			"host":       hostName,
+			"viewers":    hub.viewerCount(),
+		})
+		_ = conn.WriteFrame(ws.OpText, welcome)
+		log.Printf("[KeyWake] ● Pad 握手成功并接入本次演讲 [%s]: %s", sessionID, r.RemoteAddr)
 
 		for {
 			op, payload, err := conn.ReadMessage()
@@ -259,6 +300,29 @@ func main() {
 			}
 			if op == ws.OpBinary && len(payload) > 0 {
 				hub.broadcastBinary(payload)
+			} else if op == ws.OpText && len(payload) > 0 {
+				var msg map[string]any
+				if json.Unmarshal(payload, &msg) == nil {
+					typ, _ := msg["type"].(string)
+					if typ == "hello" {
+						w2, _ := json.Marshal(map[string]any{
+							"type":       "welcome",
+							"session_id": sessionID,
+							"host":       hostName,
+							"viewers":    hub.viewerCount(),
+						})
+						_ = conn.WriteFrame(ws.OpText, w2)
+					} else if typ == "ping" {
+						pong, _ := json.Marshal(map[string]any{
+							"type":       "pong",
+							"ts":         msg["ts"],
+							"session_id": sessionID,
+							"viewers":    hub.viewerCount(),
+							"rx_fps":     hub.lastFps.Load(),
+						})
+						_ = conn.WriteFrame(ws.OpText, pong)
+					}
+				}
 			}
 		}
 	}))
