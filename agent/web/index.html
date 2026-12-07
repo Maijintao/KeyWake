@@ -3,43 +3,51 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>KeyWake · Pad 实时大屏投屏</title>
+<title>KeyWake v0.3 · 超清 60FPS 硬件投屏</title>
 <style>
 :root {
-  --bg: #08090B;
-  --panel: rgba(20, 21, 26, 0.88);
-  --card: #1C1D24;
+  --bg: #000000;
+  --panel: rgba(18, 19, 24, 0.86);
+  --card: #1F2129;
   --red: #F21E18;
   --text: #F2F2F5;
   --muted: #8E909A;
-  --border: rgba(255,255,255,0.10);
+  --border: rgba(255,255,255,0.11);
 }
 * { box-sizing: border-box; user-select: none; }
 html, body {
-  margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+  margin: 0; padding: 0; width: 100vw; height: 100vh; overflow: hidden;
   background: var(--bg); color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif;
 }
 
-/* 全屏画布舞台 */
+/* 100% 铺满视口舞台，彻底消灭“缩小一圈黑边” */
 #stage {
-  position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
-  background: #000;
+  position: fixed; inset: 0; width: 100vw; height: 100vh;
+  display: flex; align-items: center; justify-content: center;
+  background: #000; overflow: hidden;
 }
 #videoCanvas {
-  max-width: 100vw; max-height: 100vh; object-fit: contain; display: block;
+  width: 100vw; height: 100vh; display: block;
+  object-fit: contain;
+}
+#videoCanvas.mode-cover {
+  object-fit: cover;
+}
+#videoCanvas.mode-fill {
+  object-fit: fill;
 }
 
 /* 等待 Pad 自动认主时的 Nothing 黑红工业待命页 */
 #waiting {
   position: fixed; inset: 0; z-index: 10; display: flex; flex-direction: column;
   align-items: center; justify-content: center; background: #0B0C10;
-  transition: opacity 0.25s ease;
+  transition: opacity 0.2s ease;
 }
 #waiting.hidden { opacity: 0; pointer-events: none; }
 .radar {
   width: 112px; height: 112px; border-radius: 50%; position: relative;
-  border: 1.5px solid rgba(242, 30, 24, 0.35); display: flex; align-items: center; justify-content: center;
+  border: 1.5px solid rgba(242, 30, 24, 0.38); display: flex; align-items: center; justify-content: center;
   margin-bottom: 28px;
 }
 .radar::before {
@@ -54,40 +62,35 @@ html, body {
   0% { transform: scale(0.85); opacity: 0.9; }
   100% { transform: scale(1.45); opacity: 0; }
 }
-.wait-title {
-  font-size: 26px; font-weight: 700; letter-spacing: 0.22em; margin: 0 0 10px 0;
-}
+.wait-title { font-size: 26px; font-weight: 700; letter-spacing: 0.22em; margin: 0 0 10px 0; }
 .wait-key {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 15px; color: var(--red); letter-spacing: 0.12em;
   padding: 6px 16px; border-radius: 999px; background: rgba(242,30,24,0.12);
   border: 1px solid rgba(242,30,24,0.3); margin-bottom: 16px;
 }
-.wait-sub {
-  font-size: 13.5px; color: var(--muted); text-align: center; line-height: 1.7;
-  max-width: 480px; padding: 0 20px;
-}
+.wait-sub { font-size: 13.5px; color: var(--muted); text-align: center; line-height: 1.7; max-width: 480px; }
 
-/* 自动隐藏的极简悬浮顶栏（鼠标移动时显现，静止 3 秒自动隐形不挡答辩画面） */
+/* 极简悬浮控制栏（静止 2.2 秒自动隐形，绝不遮挡答辩画面） */
 #hud {
-  position: fixed; top: 16px; left: 50%; transform: translateX(-50%); z-index: 25;
-  display: flex; align-items: center; gap: 10px; padding: 8px 14px;
+  position: fixed; top: 14px; left: 50%; transform: translateX(-50%); z-index: 25;
+  display: flex; align-items: center; gap: 8px; padding: 7px 13px;
   border-radius: 999px; background: var(--panel); border: 1px solid var(--border);
-  backdrop-filter: blur(16px); transition: opacity 0.28s ease;
+  backdrop-filter: blur(16px); transition: opacity 0.25s ease;
+  max-width: calc(100vw - 24px); overflow-x: auto;
 }
 #hud.idle { opacity: 0; pointer-events: none; }
-.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
 .dot.live { background: var(--red); box-shadow: 0 0 10px var(--red); }
-.stat { font-size: 12px; color: var(--text); letter-spacing: 0.05em; white-space: nowrap; }
+.stat { font-size: 12px; color: var(--text); letter-spacing: 0.04em; white-space: nowrap; }
 .stat.muted { color: var(--muted); }
 .btn {
-  border: none; border-radius: 999px; padding: 7px 13px; background: var(--card);
-  color: var(--text); font-size: 12px; font-weight: 600; cursor: pointer;
+  border: none; border-radius: 999px; padding: 6px 12px; background: var(--card);
+  color: var(--text); font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap;
 }
-.btn:hover { background: #2A2C36; }
-.btn.red { background: var(--red); color: #fff; }
+.btn:hover { background: #2B2E39; }
+.btn.red, .btn.on { background: var(--red); color: #fff; }
 
-/* 侧边极速文件收件箱（查看从 Pad 传过来的文件，或直接把电脑文件发给 Pad） */
 #drawer {
   position: fixed; top: 0; right: 0; bottom: 0; width: 380px; z-index: 35;
   background: #14151A; border-left: 1px solid var(--border);
@@ -125,9 +128,9 @@ html, body {
   <div class="radar"><div class="radar-core"></div></div>
   <h1 class="wait-title">KEYWAKE</h1>
   <div class="wait-key" id="waitKey">KEY · LOADING</div>
-  <div class="wait-sub" id="waitSub">
-    正在向局域网广播专属认主信标...<br/>
-    打开 OPPO Pad Mini 上的 KeyWake，1 秒自动投射 60FPS 超清画面。
+  <div class="wait-sub">
+    正在广播专属认主信标 · 原生 3K 60FPS 零延迟硬解就绪<br/>
+    打开 OPPO Pad Mini 上的 KeyWake 即可 1 秒满屏投射。
   </div>
 </div>
 
@@ -135,9 +138,11 @@ html, body {
   <span class="dot" id="stDot"></span>
   <span class="stat" id="stText">WAITING</span>
   <span class="stat muted" id="metaText">-- · -- FPS</span>
-  <button class="btn red" onclick="toggleFullscreen()">⛶ 全屏演示</button>
-  <button class="btn" onclick="requestSync()">↻ 刷新画质</button>
-  <button class="btn" onclick="toggleDrawer()">⇄ 文件收件箱</button>
+  <button class="btn red" onclick="toggleFullscreen()">⛶ 全屏</button>
+  <button class="btn" id="btnScale" onclick="cycleScaleMode()">比例：完整满屏</button>
+  <button class="btn on" id="btnSharp" onclick="toggleSharp()">✦ 超清锐化：开</button>
+  <button class="btn" onclick="requestSync()">↻ 刷新</button>
+  <button class="btn" onclick="toggleDrawer()">⇄ 文件</button>
 </div>
 
 <aside id="drawer">
@@ -155,60 +160,182 @@ const params = new URLSearchParams(location.search);
 const TOKEN = params.get('token') || '';
 
 const canvas = document.getElementById('videoCanvas');
-const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
 const waitingEl = document.getElementById('waiting');
 const hudEl = document.getElementById('hud');
 const stDot = document.getElementById('stDot');
 const stText = document.getElementById('stText');
 const metaText = document.getElementById('metaText');
 
-let ws = null;
-let decoder = null;
-let configuredCodec = '';
-let cachedConfig = null; // 缓存最新 SPS/PPS Annex-B 字节
-let gotKeyframe = false;
-let fpsCount = 0;
-let curW = 0, curH = 0;
-let idleTimer = null;
+// ---- WebGL2 GPU 零拷贝渲染 + CAS 对比度自适应超清锐化引擎 ----
+let gl = null, glProg = null, glTex = null, uSharpLoc = null, uTexelLoc = null;
+let ctx2d = null;
+let sharpEnabled = true;
+let scaleMode = 0; // 0=contain(完整等比撑满), 1=cover(零黑边铺满), 2=fill(拉伸铺满)
+
+function initRenderer() {
+  gl = canvas.getContext('webgl2', {
+    alpha: false, antialias: false, depth: false, stencil: false,
+    desynchronized: true, powerPreference: 'high-performance'
+  });
+  if (!gl) {
+    ctx2d = canvas.getContext('2d', { alpha: false, desynchronized: true });
+    return;
+  }
+
+  const vsSrc = `#version 300 es
+  in vec2 aPos;
+  out vec2 vUv;
+  void main() {
+    vUv = vec2(aPos.x * 0.5 + 0.5, 0.5 - aPos.y * 0.5);
+    gl_Position = vec4(aPos, 0.0, 1.0);
+  }`;
+
+  // AMD FidelityFX CAS 启发式对比度自适应锐化 Shader：只锐化文字与线条边缘，绝不放大噪点或产生白边光晕
+  const fsSrc = `#version 300 es
+  precision highp float;
+  uniform sampler2D uTex;
+  uniform vec2 uTexel;
+  uniform float uSharp;
+  in vec2 vUv;
+  out vec4 fragColor;
+  void main() {
+    vec3 c = texture(uTex, vUv).rgb;
+    if (uSharp <= 0.001) {
+      fragColor = vec4(c, 1.0);
+      return;
+    }
+    vec3 n = texture(uTex, vUv + vec2(0.0, -uTexel.y)).rgb;
+    vec3 s = texture(uTex, vUv + vec2(0.0,  uTexel.y)).rgb;
+    vec3 w = texture(uTex, vUv + vec2(-uTexel.x, 0.0)).rgb;
+    vec3 e = texture(uTex, vUv + vec2( uTexel.x, 0.0)).rgb;
+
+    vec3 mn = min(c, min(min(n, s), min(w, e)));
+    vec3 mx = max(c, max(max(n, s), max(w, e)));
+
+    // 自适应权重：高对比边缘（PPT 黑字白底/代码）精准增强，平滑渐变区自动衰减
+    vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(0.001)), 0.0, 1.0);
+    amp = sqrt(amp);
+    vec3 weight = -amp * (uSharp * 0.22);
+    vec3 outCol = (c + (n + s + w + e) * weight) / (1.0 + 4.0 * weight);
+    fragColor = vec4(clamp(outCol, 0.0, 1.0), 1.0);
+  }`;
+
+  const compile = (type, src) => {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    return sh;
+  };
+  glProg = gl.createProgram();
+  gl.attachShader(glProg, compile(gl.VERTEX_SHADER, vsSrc));
+  gl.attachShader(glProg, compile(gl.FRAGMENT_SHADER, fsSrc));
+  gl.linkProgram(glProg);
+  gl.useProgram(glProg);
+
+  const vbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+  const loc = gl.getAttribLocation(glProg, 'aPos');
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+
+  glTex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, glTex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+
+  uSharpLoc = gl.getUniformLocation(glProg, 'uSharp');
+  uTexelLoc = gl.getUniformLocation(glProg, 'uTexel');
+}
+initRenderer();
+
+function renderVideoFrame(frame) {
+  const fw = frame.displayWidth;
+  const fh = frame.displayHeight;
+  if (canvas.width !== fw || canvas.height !== fh) {
+    canvas.width = fw;
+    canvas.height = fh;
+    curW = fw;
+    curH = fh;
+    if (gl) gl.viewport(0, 0, fw, fh);
+  }
+  if (gl) {
+    gl.bindTexture(gl.TEXTURE_2D, glTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+    gl.uniform2f(uTexelLoc, 1.0 / fw, 1.0 / fh);
+    gl.uniform1f(uSharpLoc, sharpEnabled ? 0.85 : 0.0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  } else if (ctx2d) {
+    ctx2d.imageSmoothingEnabled = true;
+    ctx2d.imageSmoothingQuality = 'high';
+    ctx2d.drawImage(frame, 0, 0, fw, fh);
+  }
+}
+
+function toggleSharp() {
+  sharpEnabled = !sharpEnabled;
+  const b = document.getElementById('btnSharp');
+  b.textContent = sharpEnabled ? '✦ 超清锐化：开' : '✦ 超清锐化：关';
+  b.classList.toggle('on', sharpEnabled);
+  toast(sharpEnabled ? '已开启 GPU CAS 自适应超清锐化' : '已切换原始直出画面');
+}
+
+function cycleScaleMode() {
+  scaleMode = (scaleMode + 1) % 3;
+  canvas.classList.remove('mode-cover', 'mode-fill');
+  const b = document.getElementById('btnScale');
+  if (scaleMode === 0) {
+    b.textContent = '比例：完整满屏';
+    toast('等比拉满窗口（不裁切内容）');
+  } else if (scaleMode === 1) {
+    canvas.classList.add('mode-cover');
+    b.textContent = '比例：零黑边铺满';
+    toast('已铺满整个屏幕（零黑边）');
+  } else {
+    canvas.classList.add('mode-fill');
+    b.textContent = '比例：全屏拉伸';
+    toast('已全屏拉伸铺满');
+  }
+}
+
+// ---- WebCodecs 极速零积压 H.264 硬件解码 ----
+let ws = null, decoder = null, cachedConfig = null, gotKeyframe = false;
+let fpsCount = 0, curW = 0, curH = 0, idleTimer = null;
 
 function toast(msg) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.classList.add('show');
   clearTimeout(window._t);
-  window._t = setTimeout(() => el.classList.remove('show'), 2200);
+  window._t = setTimeout(() => el.classList.remove('show'), 2000);
 }
 
-// 鼠标静止 2.5 秒自动隐藏 HUD，答辩投影 100% 干净无遮挡
 function wakeHud() {
   hudEl.classList.remove('idle');
   clearTimeout(idleTimer);
   if (waitingEl.classList.contains('hidden')) {
-    idleTimer = setTimeout(() => hudEl.classList.add('idle'), 2500);
+    idleTimer = setTimeout(() => hudEl.classList.add('idle'), 2200);
   }
 }
 window.addEventListener('mousemove', wakeHud);
 window.addEventListener('click', wakeHud);
-
-// 双击画面快速切全屏
 document.getElementById('stage').addEventListener('dblclick', toggleFullscreen);
 
 function toggleFullscreen() {
-  if (!document.fullscreenElement) {
-    document.documentElement.requestFullscreen().catch(() => {});
-  } else {
-    document.exitFullscreen().catch(() => {});
-  }
+  if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
+  else document.exitFullscreen().catch(() => {});
 }
 
 setInterval(() => {
   if (curW > 0) {
-    metaText.textContent = `${curW}×${curH} · ${fpsCount} FPS · HW H.264`;
+    const modeTag = gl ? 'WebGL2 CAS' : '2D';
+    metaText.textContent = `${curW}×${curH} · ${fpsCount} FPS · ${modeTag}`;
   }
   fpsCount = 0;
 }, 1000);
 
-// 从 Annex-B SPS 字节提取标准 avc1.PPCCLL 编解码字符串
 function parseAvcCodecString(annexB) {
   for (let i = 0; i < annexB.length - 6; i++) {
     let start = -1;
@@ -219,36 +346,26 @@ function parseAvcCodecString(annexB) {
       return `avc1.${hex(annexB[start+1])}${hex(annexB[start+2])}${hex(annexB[start+3])}`;
     }
   }
-  return 'avc1.64002a';
+  return 'avc1.640033';
 }
 
 function initDecoder(codecStr) {
   if (typeof VideoDecoder === 'undefined') {
-    toast('当前浏览器不支持 WebCodecs 硬件解码，请用 Chrome 或 Edge 打开');
+    toast('当前浏览器不支持 WebCodecs 硬解，请使用 Chrome 或 Edge');
     return;
   }
-  if (decoder) {
-    try { decoder.close(); } catch (_) {}
-  }
-  configuredCodec = codecStr;
+  if (decoder) { try { decoder.close(); } catch (_) {} }
   gotKeyframe = false;
   decoder = new VideoDecoder({
     output: (frame) => {
-      const fw = frame.displayWidth;
-      const fh = frame.displayHeight;
-      if (canvas.width !== fw || canvas.height !== fh) {
-        canvas.width = fw;
-        canvas.height = fh;
-        curW = fw;
-        curH = fh;
-      }
-      ctx.drawImage(frame, 0, 0, fw, fh);
+      // 同步零排队立即 GPU 上屏并释放，干掉 rAF 16.6ms 延迟
+      renderVideoFrame(frame);
       frame.close();
       fpsCount++;
       if (!waitingEl.classList.contains('hidden')) {
         waitingEl.classList.add('hidden');
         stDot.classList.add('live');
-        stText.textContent = 'LIVE · OPPO PAD MINI';
+        stText.textContent = 'LIVE · ULTRA HD';
         wakeHud();
       }
     },
@@ -276,50 +393,34 @@ function handleBinaryPacket(buf) {
   const bytes = new Uint8Array(buf);
   if (bytes.length < 5) return;
   const tag = bytes[0];
-
   if (tag === 0x10) {
-    // [0x10][u16 w][u16 h][Annex-B SPS+PPS]
     const view = new DataView(buf);
     curW = view.getUint16(1, false);
     curH = view.getUint16(3, false);
     cachedConfig = bytes.slice(5);
-    const codecStr = parseAvcCodecString(cachedConfig);
-    initDecoder(codecStr);
+    initDecoder(parseAvcCodecString(cachedConfig));
     return;
   }
-
   if (tag === 0x11 && bytes.length > 10) {
-    // [0x11][u8 flags][u64 ptsUs][Annex-B H.264 frame]
     if (!decoder || decoder.state !== 'configured') return;
-    const flags = bytes[1];
-    const isKey = (flags & 1) !== 0;
+    const isKey = (bytes[1] & 1) !== 0;
     const view = new DataView(buf);
-    const ptsHi = view.getUint32(2, false);
-    const ptsLo = view.getUint32(6, false);
-    const ptsUs = ptsHi * 4294967296 + ptsLo;
-    let nal = bytes.subarray(10);
-
+    const ptsUs = view.getUint32(2, false) * 4294967296 + view.getUint32(6, false);
+    const nal = bytes.subarray(10);
     if (!gotKeyframe) {
       if (!isKey) return;
       gotKeyframe = true;
     }
-
-    // 关键帧前自动拼入 SPS/PPS，确保 100% 随时可解、切换不花屏
-    let chunkData = nal;
-    if (isKey && cachedConfig) {
-      chunkData = concatBytes(cachedConfig, nal);
-    }
-
-    // 丢帧防积压：若解码队列积压超过 3 帧，跳掉非关键帧保持绝对低延迟
-    if (decoder.decodeQueueSize > 3 && !isKey) return;
-
+    // 极限低延迟防积压：队列超过 1 帧直接跳过中间增量帧，永远追最新画面
+    if (decoder.decodeQueueSize > 1 && !isKey) return;
+    const chunkData = (isKey && cachedConfig) ? concatBytes(cachedConfig, nal) : nal;
     try {
       decoder.decode(new EncodedVideoChunk({
         type: isKey ? 'key' : 'delta',
         timestamp: ptsUs,
         data: chunkData
       }));
-    } catch (e) {
+    } catch (_) {
       gotKeyframe = false;
       requestSync();
     }
@@ -327,22 +428,18 @@ function handleBinaryPacket(buf) {
 }
 
 function requestSync() {
-  if (ws && ws.readyState === 1) {
-    ws.send(JSON.stringify({ type: 'req_keyframe' }));
-  }
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'req_keyframe' }));
 }
 
 function connectViewWS() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   ws = new WebSocket(`${proto}://${location.host}/ws/view?token=${encodeURIComponent(TOKEN)}`);
   ws.binaryType = 'arraybuffer';
-  ws.onopen = () => {
-    requestSync();
-  };
+  ws.onopen = () => requestSync();
   ws.onclose = () => {
     stDot.classList.remove('live');
     stText.textContent = '重连中...';
-    setTimeout(connectViewWS, 1200);
+    setTimeout(connectViewWS, 1000);
   };
   ws.onmessage = (ev) => {
     if (ev.data instanceof ArrayBuffer) {

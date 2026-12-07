@@ -38,12 +38,14 @@ public class ScreenCastService extends Service {
     public static final String ACTION_START = "com.mai.keywake.CAST_START";
     public static final String ACTION_STOP = "com.mai.keywake.CAST_STOP";
     public static final String ACTION_CONNECT_HOST = "com.mai.keywake.CONNECT_HOST";
+    public static final String ACTION_SWITCH_QUALITY = "com.mai.keywake.SWITCH_QUALITY";
     public static final String ACTION_STATE_CHANGED = "com.mai.keywake.CAST_STATE";
 
     private static final String CHANNEL_ID = "keywake_cast_channel";
     private static final int NOTIF_ID = 19731;
 
     private static volatile boolean sRunning = false;
+    private static volatile boolean sUltraMode = true; // true=原生 3K 超清(24Mbps High), false=极速 1.6K(12Mbps)
     private static volatile String sStatusLine = "未启动投屏";
     private static volatile String sConnectedIp = "";
     private static volatile int sConnectedPort = KeyIdentity.DEFAULT_SERVICE_PORT;
@@ -66,6 +68,8 @@ public class ScreenCastService extends Service {
     private byte[] lastConfigPacket = null;
 
     public static boolean isRunning() { return sRunning; }
+    public static boolean isUltraMode() { return sUltraMode; }
+    public static void setUltraMode(boolean ultra) { sUltraMode = ultra; }
     public static String getStatusLine() { return sStatusLine; }
     public static String getConnectedIp() { return sConnectedIp; }
     public static int getConnectedPort() { return sConnectedPort; }
@@ -83,6 +87,18 @@ public class ScreenCastService extends Service {
         if (ACTION_STOP.equals(act)) {
             stopAllAndFinish();
             return START_NOT_STICKY;
+        }
+        if (ACTION_SWITCH_QUALITY.equals(act)) {
+            if (sRunning && mediaProjection != null) {
+                stopEncoderPipeline();
+                startEncoderPipeline();
+                if (!targetIp.isEmpty()) {
+                    updateState("● 正在 60FPS " + (sUltraMode ? "原生 3K 超清" : "极速 1.6K")
+                            + " → " + targetHost + " (" + sEncW + "×" + sEncH + ")",
+                            targetIp, targetPort, targetHost);
+                }
+            }
+            return START_STICKY;
         }
         if (ACTION_CONNECT_HOST.equals(act)) {
             String ip = intent.getStringExtra("ip");
@@ -204,8 +220,9 @@ public class ScreenCastService extends Service {
         int rawH = dm.heightPixels;
         int dpi = dm.densityDpi;
 
-        // 长边压缩至 1920px 且严格 16 字节对齐，兼顾极高锐利度与 60fps 超低延迟
-        int maxEdge = 1920;
+        // 原生 3K 超清档保留 1:1 原生分辨率（OPPO Pad Mini 2520x1680，零缩放糊边！），极速档 1680px
+        int maxEdge = sUltraMode ? 2560 : 1680;
+        int bitrate = sUltraMode ? 24_000_000 : 12_000_000;
         float scale = Math.min(1f, (float) maxEdge / Math.max(rawW, rawH));
         int encW = align16(Math.round(rawW * scale));
         int encH = align16(Math.round(rawH * scale));
@@ -213,19 +230,17 @@ public class ScreenCastService extends Service {
         sEncH = encH;
 
         try {
-            MediaFormat fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, encW, encH);
-            fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-            fmt.setInteger(MediaFormat.KEY_BIT_RATE, 10_000_000); // 10 Mbps 超清锐利文字
-            fmt.setInteger(MediaFormat.KEY_FRAME_RATE, 60);
-            fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
-            fmt.setInteger(MediaFormat.KEY_PRIORITY, 0); // 实时最高优先级
-            if (Build.VERSION.SDK_INT >= 30) {
-                fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
-            }
-            fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L); // 静止补帧防黑屏
-
+            MediaFormat fmt = buildAvcFormat(encW, encH, bitrate, true);
             codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
-            codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            try {
+                codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            } catch (Exception fallbackEx) {
+                // 极少数机型不支持 High Profile 5.1 时自动优雅降级标准配置
+                codec.release();
+                codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+                fmt = buildAvcFormat(encW, encH, bitrate, false);
+                codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            }
             inputSurface = codec.createInputSurface();
             codec.start();
 
@@ -242,6 +257,30 @@ public class ScreenCastService extends Service {
         }
     }
 
+    private MediaFormat buildAvcFormat(int encW, int encH, int bitrate, boolean highProfile) {
+        MediaFormat fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, encW, encH);
+        fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+        fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
+        fmt.setInteger(MediaFormat.KEY_FRAME_RATE, 60);
+        fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+        fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
+        if (Build.VERSION.SDK_INT >= 29) {
+            // 强制零 B 帧：消灭 33~50ms 编码重排延迟，画面滑动极致跟手！
+            fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
+        }
+        fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, 60);
+        fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 1_000_000L);
+        if (highProfile) {
+            // High Profile 开启 CABAC 与 8x8 DCT，文字/PPT 公式边缘锐利度大幅提升
+            fmt.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh);
+            fmt.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel51);
+        }
+        return fmt;
+    }
+
     private void encodeLoop(int encW, int encH) {
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         byte[] sendBuf = new byte[512 * 1024];
@@ -249,7 +288,7 @@ public class ScreenCastService extends Service {
         while (encoding && codec != null) {
             int outIdx;
             try {
-                outIdx = codec.dequeueOutputBuffer(info, 25_000);
+                outIdx = codec.dequeueOutputBuffer(info, 6_000);
             } catch (Exception e) {
                 break;
             }

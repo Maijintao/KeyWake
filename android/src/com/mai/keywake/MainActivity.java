@@ -49,7 +49,7 @@ public class MainActivity extends Activity {
     private BeaconListener listener;
 
     private TextView keyIdText, statusText;
-    private Button mainCastBtn, sendFileBtn;
+    private Button mainCastBtn, sendFileBtn, qualityBtn;
     private LinearLayout hostListContainer;
 
     private String pendingIp = "";
@@ -93,7 +93,7 @@ public class MainActivity extends Activity {
         topBar.addView(redDot, dotLp);
 
         TextView title = new TextView(this);
-        title.setText("KEYWAKE  v0.2");
+        title.setText("KEYWAKE  v0.3");
         title.setTextColor(0xFFF2F2F5);
         title.setTextSize(22f);
         title.setLetterSpacing(0.14f);
@@ -101,7 +101,7 @@ public class MainActivity extends Activity {
         topBar.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText("平板 60FPS H.264 硬件投屏 → 讲台 Win / Mac 零驱动大屏接管");
+        sub.setText("原生 3K 60FPS 零 B 帧硬编 + GPU CAS 超清锐化大屏引擎");
         sub.setTextColor(0xFF8E909A);
         sub.setTextSize(12.5f);
         sub.setPadding(0, dp(6), 0, dp(22));
@@ -167,10 +167,22 @@ public class MainActivity extends Activity {
         rowLp.topMargin = dp(10);
         card.addView(subRow, rowLp);
 
-        sendFileBtn = makePillBtn("⬆ 甩文件到电脑打开", false, v -> openFilePickerForUpload());
-        subRow.addView(sendFileBtn, weightLp(0, 5));
-        subRow.addView(makePillBtn("手动输 IP 投屏", false, v -> showManualIpDialog()), weightLp(5, 5));
-        subRow.addView(makePillBtn("重配钥匙", false, v -> showEditKeyDialog()), weightLp(5, 0));
+        sendFileBtn = makePillBtn("⬆ 甩文件打开", false, v -> openFilePickerForUpload());
+        subRow.addView(sendFileBtn, weightLp(0, 4));
+        qualityBtn = makePillBtn("原生 3K 超清", false, v -> {
+            boolean next = !ScreenCastService.isUltraMode();
+            ScreenCastService.setUltraMode(next);
+            if (ScreenCastService.isRunning()) {
+                Intent sw = new Intent(this, ScreenCastService.class);
+                sw.setAction(ScreenCastService.ACTION_SWITCH_QUALITY);
+                startService(sw);
+            }
+            refreshUI();
+            Toast.makeText(this, next ? "已切至 原生 3K 超清 (24Mbps)" : "已切至 极速 1.6K 低延迟 (12Mbps)", Toast.LENGTH_SHORT).show();
+        });
+        subRow.addView(qualityBtn, weightLp(4, 4));
+        subRow.addView(makePillBtn("手动 IP", false, v -> showManualIpDialog()), weightLp(4, 4));
+        subRow.addView(makePillBtn("重配钥匙", false, v -> showEditKeyDialog()), weightLp(4, 0));
 
         TextView listHeader = new TextView(this);
         listHeader.setText("已捕获同钥匙讲台电脑（点击可切换投屏目标）");
@@ -383,6 +395,11 @@ public class MainActivity extends Activity {
     private void refreshUI() {
         KeyIdentity id = KeyIdentity.load(this);
         keyIdText.setText(id.isValid() ? id.keyId : "未绑定钥匙");
+        if (qualityBtn != null) {
+            boolean ultra = ScreenCastService.isUltraMode();
+            qualityBtn.setText(ultra ? "画质：原生 3K" : "画质：极速 1.6K");
+            setPillColor(qualityBtn, ultra ? 0xFF332022 : 0xFF282A32);
+        }
         boolean running = ScreenCastService.isRunning();
         if (running) {
             statusText.setText(ScreenCastService.getStatusLine());

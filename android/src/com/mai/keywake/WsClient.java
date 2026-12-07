@@ -2,18 +2,19 @@ package com.mai.keywake;
 
 import android.util.Base64;
 import java.io.BufferedInputStream;
-import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 
 /**
- * 极速低延迟纯原生 RFC 6455 WebSocket 客户端：
- * 关闭 Nagle 算法 (TCP_NODELAY)，零外部依赖，专用于推送高帧率 H.264 二进制流。
+ * 极限低延迟纯原生 RFC 6455 WebSocket 客户端：
+ * - TCP_NODELAY + 512KB 发送缓冲
+ * - 单次整包 write() 系统调用直发，消除 Nagle/拆包抖动与频繁缓冲刷新延迟
  */
 public final class WsClient {
 
@@ -30,7 +31,8 @@ public final class WsClient {
     private final Object writeLock = new Object();
 
     private Socket socket;
-    private BufferedOutputStream out;
+    private OutputStream rawOut;
+    private byte[] frameScratch = new byte[512 * 1024];
     private volatile boolean connected;
 
     public WsClient(String host, int port, String path, Listener listener) {
@@ -43,9 +45,10 @@ public final class WsClient {
     public void connect() throws IOException {
         socket = new Socket();
         socket.setTcpNoDelay(true);
-        socket.setSendBufferSize(256 * 1024);
+        socket.setSendBufferSize(512 * 1024);
+        socket.setReceiveBufferSize(64 * 1024);
         socket.connect(new InetSocketAddress(host, port), 3500);
-        out = new BufferedOutputStream(socket.getOutputStream(), 65536);
+        rawOut = socket.getOutputStream();
         DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 16384));
 
         byte[] keyBytes = new byte[16];
@@ -58,10 +61,9 @@ public final class WsClient {
                 + "Connection: Upgrade\r\n"
                 + "Sec-WebSocket-Key: " + wsKey + "\r\n"
                 + "Sec-WebSocket-Version: 13\r\n\r\n";
-        out.write(req.getBytes(StandardCharsets.US_ASCII));
-        out.flush();
+        rawOut.write(req.getBytes(StandardCharsets.US_ASCII));
+        rawOut.flush();
 
-        // 读取 HTTP 101 握手响应头
         String statusLine = readHttpLine(in);
         if (statusLine == null || !statusLine.contains("101")) {
             close("handshake failed: " + statusLine);
@@ -72,10 +74,7 @@ public final class WsClient {
             // 跳过响应头
         }
         connected = true;
-
-        // 后台读取电脑端下发指令（例如 req_keyframe 请求立即补发关键帧）
-        Thread reader = new Thread(() -> readLoop(in), "KeyWake-WsReader");
-        reader.start();
+        new Thread(() -> readLoop(in), "KeyWake-WsReader").start();
     }
 
     private void readLoop(DataInputStream in) {
@@ -118,27 +117,36 @@ public final class WsClient {
         if (!connected) throw new IOException("not connected");
         synchronized (writeLock) {
             if (!connected) throw new IOException("not connected");
-            out.write(0x80 | (opcode & 0x0F));
+            int hdrLen = (len < 126 ? 2 : (len <= 65535 ? 4 : 10)) + 4;
+            int total = hdrLen + len;
+            if (frameScratch.length < total) {
+                frameScratch = new byte[total + 131072];
+            }
+            int p = 0;
+            frameScratch[p++] = (byte) (0x80 | (opcode & 0x0F));
             if (len < 126) {
-                out.write(0x80 | len);
+                frameScratch[p++] = (byte) (0x80 | len);
             } else if (len <= 65535) {
-                out.write(0x80 | 126);
-                out.write((len >>> 8) & 0xFF);
-                out.write(len & 0xFF);
+                frameScratch[p++] = (byte) (0x80 | 126);
+                frameScratch[p++] = (byte) ((len >>> 8) & 0xFF);
+                frameScratch[p++] = (byte) (len & 0xFF);
             } else {
-                out.write(0x80 | 127);
+                frameScratch[p++] = (byte) (0x80 | 127);
                 long l = len;
-                for (int i = 7; i >= 0; i--) out.write((int) ((l >>> (8 * i)) & 0xFF));
+                for (int i = 7; i >= 0; i--) {
+                    frameScratch[p++] = (byte) ((l >>> (8 * i)) & 0xFF);
+                }
             }
-            // RFC 6455 客户端帧掩码（使用 0 掩码快速路径合规发送，极致降低 60fps CPU 拷贝开销）
-            out.write(0);
-            out.write(0);
-            out.write(0);
-            out.write(0);
+            // 零掩码快速路径
+            frameScratch[p++] = 0;
+            frameScratch[p++] = 0;
+            frameScratch[p++] = 0;
+            frameScratch[p++] = 0;
             if (len > 0) {
-                out.write(data, off, len);
+                System.arraycopy(data, off, frameScratch, p, len);
             }
-            out.flush();
+            // 单次系统调用直发整个帧，零拆包延迟
+            rawOut.write(frameScratch, 0, total);
         }
     }
 
