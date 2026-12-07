@@ -427,7 +427,8 @@ func main() {
 		}
 	}))
 
-	// 电脑大屏观战页入口：零延迟转发 Pad 推上来的 H.264 硬件流 + 回传遥控状态给 Pad
+	// 电脑大屏观战页入口：零延迟转发 Pad 推上来的 H.264 硬件流 + 回传遥控状态给 Pad + 自动进全屏
+	var lastAutoFs atomic.Int64
 	mux.HandleFunc("/ws/view", auth(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := ws.Upgrade(w, r)
 		if err != nil {
@@ -448,6 +449,12 @@ func main() {
 					hub.requestPadKeyframe()
 				} else if strings.Contains(txt, "display_state") {
 					hub.sendPadText(payload)
+				} else if strings.Contains(txt, "auto_fullscreen") {
+					now := time.Now().Unix()
+					prev := lastAutoFs.Load()
+					if now-prev >= 4 && lastAutoFs.CompareAndSwap(prev, now) {
+						go capture.ToggleFullscreen()
+					}
 				}
 			}
 		}
@@ -500,7 +507,7 @@ func main() {
 func printBanner(cfg *identity.KeyConfig, keyPath string, created bool, localURL string) {
 	ips := discovery.LocalIPv4List()
 	fmt.Println("============================================================")
-	fmt.Println("  ● KEYWAKE v0.8 — 绕 VPN 直连 · 3K 无撕裂 · Pad 全遥控")
+	fmt.Println("  ● KEYWAKE v0.9 — 2K 无黑边自动全屏 · 插盘自动唤醒")
 	fmt.Println("============================================================")
 	fmt.Printf("  钥匙 ID  : %s  (等待 %s 自动认主...)\n", cfg.KeyID, cfg.PadName)
 	fmt.Printf("  钥匙文件 : %s%s\n", keyPath, map[bool]string{true: " [已新铸造]", false: ""}[created])

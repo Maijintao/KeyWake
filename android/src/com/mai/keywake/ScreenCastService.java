@@ -76,11 +76,14 @@ public class ScreenCastService extends Service {
     }
 
     private static volatile boolean sRunning = false;
-    private static volatile int sQualityTier = QUALITY_3K;
+    private static volatile int sQualityTier = QUALITY_2K; // 默认 2K 丝滑画质 (1920x1280 / 12Mbps / 60FPS)
     private static volatile boolean sHandshakeOk = false;
     private static volatile boolean sViaTunnel = false;
     private static volatile boolean sRemoteSharp = false;
-    private static volatile int sRemoteScale = 0; // 0=完整满屏, 1=零黑边铺满, 2=全屏拉伸
+    private static volatile int sRemoteScale = 1; // 默认 1=零黑边自延展铺满 (cover)
+    private static volatile String sBannerMsg = "";
+    private static volatile boolean sBannerError = false;
+    private static volatile long sBannerSeq = 0L;
     private static volatile String sStatusLine = "未启动投屏";
     private static volatile String sConnectedIp = "";
     private static volatile int sConnectedPort = KeyIdentity.DEFAULT_SERVICE_PORT;
@@ -276,6 +279,9 @@ public class ScreenCastService extends Service {
     public static String getConnectedTunnel() { return sConnectedTunnel; }
     public static boolean isViaTunnel() { return sViaTunnel; }
     public static String getConnectedHost() { return sConnectedHost; }
+    public static String getBannerMsg() { return sBannerMsg; }
+    public static boolean isBannerError() { return sBannerError; }
+    public static long getBannerSeq() { return sBannerSeq; }
 
     public static String qualityLabel() {
         if (sViaTunnel && sHandshakeOk) return "跨网流畅 1.2K";
@@ -873,7 +879,7 @@ public class ScreenCastService extends Service {
         PendingIntent pi = PendingIntent.getActivity(this, 1, openIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification notif = new Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("KeyWake v0.8 · 跨网硬件投屏")
+                .setContentTitle("KeyWake v0.9 · 2K 无黑边全屏投屏")
                 .setContentText(text)
                 .setSmallIcon(android.R.drawable.ic_menu_share)
                 .setContentIntent(pi)
@@ -901,8 +907,16 @@ public class ScreenCastService extends Service {
         sendBroadcast(i);
     }
 
+    /**
+     * 彻底停用系统 Toast（ColorOS 16 在 VirtualDisplay 录屏合成时会把系统 Toast 浮层抹成纯黑块！），
+     * 改为页面内原生 Banner 广播 + 前台通知实时更新，投屏画面 100% 干净零黑块。
+     */
     private void toastUi(String msg) {
-        mainHandler.post(() -> Toast.makeText(getApplicationContext(), msg, Toast.LENGTH_SHORT).show());
+        sBannerMsg = msg == null ? "" : msg;
+        sBannerError = sBannerMsg.contains("失败") || sBannerMsg.contains("断开")
+                || sBannerMsg.contains("超时") || sBannerMsg.contains("异常") || sBannerMsg.contains("⚠");
+        sBannerSeq++;
+        broadcastUiRefresh();
     }
 
     private static int align16(int v) {

@@ -50,9 +50,16 @@ if [ -n "$USB_TARGET" ] && [ -d "$USB_TARGET" ]; then
   [ -f "$TP/cloudflared-win-amd64.exe" ] && [ ! -f "$KW_OUT/bin/cloudflared-win-amd64.exe" ] && cp "$TP/cloudflared-win-amd64.exe" "$KW_OUT/bin/"
   cp "$KEY_LOCAL" "$KW_OUT/bin/key.json"
   cp "$DIST/KeyWake.apk" "$KW_OUT/bin/KeyWake.apk"
+  cp "$ROOT/scripts/prompt-mac.js" "$KW_OUT/bin/prompt-mac.js"
+  cp "$ROOT/scripts/watch-mac.sh" "$KW_OUT/bin/watch-mac.sh"
+  cp "$ROOT/scripts/prompt-win.ps1" "$KW_OUT/bin/prompt-win.ps1"
+  cp "$ROOT/scripts/watch-win.ps1" "$KW_OUT/bin/watch-win.ps1"
+  cp "$ROOT/scripts/setup-win.ps1" "$KW_OUT/bin/setup-win.ps1"
   cp "$ROOT/scripts/KeyWake-Win.bat" "$KW_OUT/KeyWake-Win.bat"
   cp "$ROOT/scripts/KeyWake-Mac.command" "$KW_OUT/KeyWake-Mac.command"
-  chmod +x "$KW_OUT/KeyWake-Mac.command" 2>/dev/null || true
+  cp "$ROOT/scripts/KeyWake-AutoMode-Win.bat" "$KW_OUT/KeyWake-AutoMode-Win.bat"
+  cp "$ROOT/scripts/KeyWake-AutoMode-Mac.command" "$KW_OUT/KeyWake-AutoMode-Mac.command"
+  chmod +x "$KW_OUT/KeyWake-Mac.command" "$KW_OUT/KeyWake-AutoMode-Mac.command" "$KW_OUT/bin/watch-mac.sh" 2>/dev/null || true
   dot_clean -m "$KW_OUT" 2>/dev/null || true
   rm -f "$USB_TARGET/._KeyWake" 2>/dev/null || true
   echo "U 盘部署完成！所有文件已整洁收拢至 $KW_OUT/"

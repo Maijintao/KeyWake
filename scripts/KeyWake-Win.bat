@@ -1,5 +1,5 @@
 @echo off
-title KeyWake v0.7
+title KeyWake v0.9
 taskkill /F /IM keywake-win-amd64.exe >nul 2>&1
 taskkill /F /IM cloudflared-win-amd64.exe >nul 2>&1
 set "EXE=%~dp0bin\keywake-win-amd64.exe"

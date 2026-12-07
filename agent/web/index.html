@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>KeyWake v0.7 · 3K 60FPS 无撕裂大屏</title>
+<title>KeyWake v0.9 · 2K/3K 无黑边全屏硬解</title>
 <style>
 :root {
   --bg: #000000;
@@ -116,9 +116,9 @@ html, body {
 </head>
 <body>
 <div id="stage">
-  <!-- 双 Canvas 零开销切换：默认 2D 零拷贝 GPU 合成（3K 60FPS 零撕裂零负载），开启锐化秒切 WebGL2 CAS -->
-  <canvas id="canvas2d" class="vcanvas"></canvas>
-  <canvas id="canvasGL" class="vcanvas hidden"></canvas>
+  <!-- 双 Canvas 零开销切换：默认 2D 零拷贝 GPU 合成 + 零黑边自延展铺满 -->
+  <canvas id="canvas2d" class="vcanvas mode-cover"></canvas>
+  <canvas id="canvasGL" class="vcanvas mode-cover hidden"></canvas>
 </div>
 
 <div id="waiting">
@@ -136,7 +136,7 @@ html, body {
   <span class="stat" id="stText">WAITING</span>
   <span class="stat muted" id="metaText">-- · -- FPS</span>
   <button class="btn red" onclick="toggleFullscreen()">⛶ 全屏</button>
-  <button class="btn" id="btnScale" onclick="cycleScaleMode()">比例：完整满屏</button>
+  <button class="btn" id="btnScale" onclick="cycleScaleMode()">比例：零黑边铺满</button>
   <button class="btn" id="btnSharp" onclick="toggleSharp()">✦ 超清锐化：关</button>
   <button class="btn" onclick="requestSync()">↻ 刷新</button>
   <button class="btn" onclick="toggleDrawer()">⇄ 文件</button>
@@ -168,7 +168,8 @@ const metaText = document.getElementById('metaText');
 const ctx2d = canvas2d.getContext('2d', { alpha: false });
 let gl = null, glProg = null, glTex = null, uSharpLoc = null, uTexelLoc = null;
 let sharpEnabled = false; // 默认极速零拷贝原画，杜绝 3K 纹理拷贝拖慢与撕裂；Pad 可一键开启 CAS 锐化
-let scaleMode = 0;        // 0=contain(完整满屏), 1=cover(零黑边铺满), 2=fill(全屏拉伸)
+let scaleMode = 1;        // 默认 1=cover(零黑边自延展铺满), 0=contain(完整满屏), 2=fill(全屏拉伸)
+let autoFullscreenDone = false;
 
 function ensureWebGL() {
   if (gl) return true;
@@ -290,6 +291,18 @@ function flushPendingFrame() {
     stDot.classList.add('live');
     stText.textContent = 'LIVE · VSYNC';
     wakeHud();
+    // 连上 Pad 收到第一帧画面后，自动进入无黑边真全屏！
+    if (!autoFullscreenDone) {
+      autoFullscreenDone = true;
+      if (!document.fullscreenElement) {
+        document.documentElement.requestFullscreen().catch(() => {
+          // 浏览器策略拦截无手势全屏时，通知 Go 服务端触发系统级 F11 / Ctrl+Cmd+F
+          if (ws && ws.readyState === 1) {
+            ws.send(JSON.stringify({ type: 'auto_fullscreen' }));
+          }
+        });
+      }
+    }
   }
 }
 
@@ -533,6 +546,7 @@ function connectViewWS() {
           stDot.classList.remove('live');
           stText.textContent = 'WAITING';
           gotKeyframe = false;
+          autoFullscreenDone = false;
         } else if (msg.type === 'file_received') {
           toast('收到来自 Pad 的文件：' + msg.name);
           if (document.getElementById('drawer').classList.contains('open')) loadInbox();

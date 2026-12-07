@@ -43,10 +43,14 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_FILE = 9102;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
-    private TextView keyIdText, statusText;
+    private TextView keyIdText, statusText, inlineBanner;
     private Button mainCastBtn, sendFileBtn, qualityBtn;
     private Button remoteFsBtn, remoteScaleBtn, remoteSharpBtn, remoteSyncBtn;
     private LinearLayout remotePanel, hostListContainer;
+    private long lastSeenBannerSeq = 0L;
+    private final Runnable hideBannerTask = () -> {
+        if (inlineBanner != null) inlineBanner.setVisibility(View.GONE);
+    };
 
     private volatile boolean probing = false;
     private String pendingIp = "";
@@ -105,7 +109,7 @@ public class MainActivity extends Activity {
         topBar.addView(redDot, dotLp);
 
         TextView title = new TextView(this);
-        title.setText("KEYWAKE  v0.8");
+        title.setText("KEYWAKE  v0.9");
         title.setTextColor(0xFFF2F2F5);
         title.setTextSize(22f);
         title.setLetterSpacing(0.14f);
@@ -113,11 +117,22 @@ public class MainActivity extends Activity {
         topBar.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText("先握手再投屏 · 3K VSync 无撕裂 · Pad 全遥控讲台大屏");
+        sub.setText("默认 2K 无黑边自动全屏 · 绕 VPN 直连 · 零黑块提示");
         sub.setTextColor(0xFF8E909A);
         sub.setTextSize(12.5f);
-        sub.setPadding(0, dp(6), 0, dp(20));
+        sub.setPadding(0, dp(6), 0, dp(16));
         root.addView(sub);
+
+        // 原生页面内嵌 Nothing 胶囊提示条（彻底取代会被 ColorOS 投屏渲染成纯黑块的系统 Toast）
+        inlineBanner = new TextView(this);
+        inlineBanner.setTextColor(Color.WHITE);
+        inlineBanner.setTextSize(13f);
+        inlineBanner.setPadding(dp(16), dp(11), dp(16), dp(11));
+        inlineBanner.setVisibility(View.GONE);
+        LinearLayout.LayoutParams banLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        banLp.bottomMargin = dp(14);
+        root.addView(inlineBanner, banLp);
 
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
@@ -158,7 +173,7 @@ public class MainActivity extends Activity {
                 if (latest != null) {
                     preVerifyThenRequestCast(latest.ipsCsv, latest.port, latest.tunnelUrl, latest.host, latest.sessionId);
                 } else {
-                    Toast.makeText(this, "未发现 U 盘电脑，请先插入 U 盘启动电脑端或点「应急输 IP」", Toast.LENGTH_LONG).show();
+                    showInlineBanner("未发现 U 盘电脑，请先插入 U 盘启动电脑端或点「应急输 IP」", true);
                 }
             }
         });
@@ -206,7 +221,7 @@ public class MainActivity extends Activity {
 
         sendFileBtn = makePillBtn("⬆ 甩文件打开", false, v -> openFilePickerForUpload());
         subRow.addView(sendFileBtn, weightLp(0, 4));
-        qualityBtn = makePillBtn("画质：原生 3K", false, v -> {
+        qualityBtn = makePillBtn("画质：2K 丝滑", false, v -> {
             int next = (ScreenCastService.getQualityTier() + 1) % 3;
             ScreenCastService.setQualityTier(next);
             if (ScreenCastService.isRunning()) {
@@ -217,7 +232,7 @@ public class MainActivity extends Activity {
             refreshUI();
             String tip = next == ScreenCastService.QUALITY_3K ? "原生 3K (18Mbps · 60FPS)"
                     : (next == ScreenCastService.QUALITY_2K ? "2K 丝滑 (12Mbps · 60FPS)" : "极速 1.6K (8Mbps · 60FPS)");
-            Toast.makeText(this, "已切至 " + tip, Toast.LENGTH_SHORT).show();
+            showInlineBanner("已切至 " + tip, false);
         });
         subRow.addView(qualityBtn, weightLp(4, 4));
         subRow.addView(makePillBtn("应急输 IP", false, v -> showManualIpDialog()), weightLp(4, 4));
@@ -263,16 +278,29 @@ public class MainActivity extends Activity {
         ui.removeCallbacks(refreshTicker);
     }
 
+    private void showInlineBanner(String msg, boolean isError) {
+        if (inlineBanner == null || msg == null || msg.isEmpty()) return;
+        inlineBanner.setText((isError ? "✕ " : "● ") + msg);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(isError ? 0xFF3B181A : 0xFF173326);
+        bg.setCornerRadius(dp(14));
+        bg.setStroke(dp(1), isError ? 0x88F21E18 : 0x8839D98A);
+        inlineBanner.setBackground(bg);
+        inlineBanner.setVisibility(View.VISIBLE);
+        ui.removeCallbacks(hideBannerTask);
+        ui.postDelayed(hideBannerTask, 3200L);
+    }
+
     private void sendRemoteCmd(String cmd, String tip) {
         if (!ScreenCastService.isRunning() || !ScreenCastService.isHandshakeOk()) {
-            Toast.makeText(this, "请先连接讲台电脑后再使用大屏遥控", Toast.LENGTH_SHORT).show();
+            showInlineBanner("请先连接讲台电脑后再使用大屏遥控", true);
             return;
         }
         Intent i = new Intent(this, ScreenCastService.class);
         i.setAction(ScreenCastService.ACTION_REMOTE_CMD);
         i.putExtra("cmd", cmd);
         startService(i);
-        Toast.makeText(this, tip, Toast.LENGTH_SHORT).show();
+        showInlineBanner(tip, false);
     }
 
     /**
@@ -295,7 +323,7 @@ public class MainActivity extends Activity {
                     statusText.setTextColor(0xFFF21E18);
                     statusText.setText("✕ 预检握手失败：" + pr.error);
                     refreshUI();
-                    Toast.makeText(this, "无法连通电脑：" + pr.error, Toast.LENGTH_LONG).show();
+                    showInlineBanner("无法连通电脑：" + pr.error, true);
                     return;
                 }
                 String resolvedHost = !pr.host.isEmpty() ? pr.host : hostName;
@@ -305,7 +333,7 @@ public class MainActivity extends Activity {
                         : ("内网直连 " + pr.bestIp + " · " + pr.rttMs + "ms");
                 statusText.setTextColor(0xFF39D98A);
                 statusText.setText("● 握手已确认 [" + routeTip + "]，请在弹窗中选择投屏内容");
-                Toast.makeText(this, "● 已连通 " + resolvedHost + " [" + routeTip + "]，确认即可开投！", Toast.LENGTH_SHORT).show();
+                showInlineBanner("已连通 " + resolvedHost + " [" + routeTip + "]，确认即可开投", false);
 
                 pendingIp = pr.viaTunnel ? "" : pr.bestIp;
                 pendingPort = pr.port;
@@ -353,7 +381,7 @@ public class MainActivity extends Activity {
                 refreshUI();
             } else {
                 refreshUI();
-                Toast.makeText(this, "已取消屏幕投射授权", Toast.LENGTH_SHORT).show();
+                showInlineBanner("已取消屏幕投射授权", true);
             }
         } else if (requestCode == REQ_PICK_FILE && resultCode == RESULT_OK && data != null && data.getData() != null) {
             uploadUriToComputer(data.getData());
@@ -362,7 +390,7 @@ public class MainActivity extends Activity {
 
     private void openFilePickerForUpload() {
         if (resolveUploadBaseUrl().isEmpty()) {
-            Toast.makeText(this, "当前没有在线的 U 盘演讲电脑", Toast.LENGTH_SHORT).show();
+            showInlineBanner("当前没有在线的 U 盘演讲电脑", true);
             return;
         }
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -392,7 +420,7 @@ public class MainActivity extends Activity {
         String baseUrl = resolveUploadBaseUrl();
         if (baseUrl.isEmpty()) return;
         String fileName = queryDisplayName(uri);
-        Toast.makeText(this, "正在推送 " + fileName + " 到讲台电脑...", Toast.LENGTH_SHORT).show();
+        showInlineBanner("正在推送 " + fileName + " 到讲台电脑...", false);
 
         new Thread(() -> {
             try {
@@ -417,11 +445,11 @@ public class MainActivity extends Activity {
                 }
                 int code = conn.getResponseCode();
                 conn.disconnect();
-                ui.post(() -> Toast.makeText(this,
+                ui.post(() -> showInlineBanner(
                         code == 200 ? ("已传到电脑桌面并自动打开：" + fileName) : ("传输失败 HTTP " + code),
-                        Toast.LENGTH_LONG).show());
+                        code != 200));
             } catch (Exception e) {
-                ui.post(() -> Toast.makeText(this, "文件发送失败：" + e.getMessage(), Toast.LENGTH_LONG).show());
+                ui.post(() -> showInlineBanner("文件发送失败：" + e.getMessage(), true));
             }
         }).start();
     }
@@ -441,6 +469,11 @@ public class MainActivity extends Activity {
     }
 
     private void refreshUI() {
+        long bseq = ScreenCastService.getBannerSeq();
+        if (bseq > lastSeenBannerSeq) {
+            lastSeenBannerSeq = bseq;
+            showInlineBanner(ScreenCastService.getBannerMsg(), ScreenCastService.isBannerError());
+        }
         KeyIdentity id = KeyIdentity.load(this);
         keyIdText.setText(id.isValid() ? id.keyId : "未绑定钥匙");
 
