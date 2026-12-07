@@ -28,10 +28,9 @@ import android.view.WindowManager;
 import java.nio.ByteBuffer;
 
 /**
- * KeyWake v0.2 骁龙硬件 H.264 60fps 零拷贝屏幕投射后台服务：
- * - MediaProjection -> VirtualDisplay -> Surface -> MediaCodec (video/avc)
- * - 实时监听屏幕旋转并自动平滑重建分辨率，横竖屏无缝切换
- * - 响应电脑大屏的 req_keyframe 指令，新窗口 0.05 秒瞬时出画面
+ * KeyWake v0.3.1 骁龙硬件 H.264 60fps 零拷贝投屏服务：
+ * - 修复 Android 14/15/16 横竖屏旋转闪断：复用同一个 VirtualDisplay，仅 resize + setSurface，零断开！
+ * - 内置后台常驻认主监听 + 断线自动重连：切到小红书/PPT 后台也能无缝重连当前在线 U 盘电脑。
  */
 public class ScreenCastService extends Service {
 
@@ -45,7 +44,7 @@ public class ScreenCastService extends Service {
     private static final int NOTIF_ID = 19731;
 
     private static volatile boolean sRunning = false;
-    private static volatile boolean sUltraMode = true; // true=原生 3K 超清(24Mbps High), false=极速 1.6K(12Mbps)
+    private static volatile boolean sUltraMode = true;
     private static volatile String sStatusLine = "未启动投屏";
     private static volatile String sConnectedIp = "";
     private static volatile int sConnectedPort = KeyIdentity.DEFAULT_SERVICE_PORT;
@@ -57,15 +56,18 @@ public class ScreenCastService extends Service {
     private MediaCodec codec;
     private Surface inputSurface;
     private WsClient wsClient;
+    private BeaconListener bgBeaconListener;
     private Thread encodeThread;
     private volatile boolean encoding;
+    private volatile boolean connecting;
     private int lastOrientation = Configuration.ORIENTATION_UNDEFINED;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final Object pipelineLock = new Object();
 
     private String targetIp = "";
     private int targetPort = KeyIdentity.DEFAULT_SERVICE_PORT;
     private String targetHost = "";
-    private byte[] lastConfigPacket = null;
+    private volatile byte[] lastConfigPacket = null;
 
     public static boolean isRunning() { return sRunning; }
     public static boolean isUltraMode() { return sUltraMode; }
@@ -90,9 +92,8 @@ public class ScreenCastService extends Service {
         }
         if (ACTION_SWITCH_QUALITY.equals(act)) {
             if (sRunning && mediaProjection != null) {
-                stopEncoderPipeline();
-                startEncoderPipeline();
-                if (!targetIp.isEmpty()) {
+                reconfigureEncoderInPlace();
+                if (!sConnectedIp.isEmpty()) {
                     updateState("● 正在 60FPS " + (sUltraMode ? "原生 3K 超清" : "极速 1.6K")
                             + " → " + targetHost + " (" + sEncW + "×" + sEncH + ")",
                             targetIp, targetPort, targetHost);
@@ -118,7 +119,6 @@ public class ScreenCastService extends Service {
             if (targetIp == null) targetIp = "";
             if (targetHost == null) targetHost = targetIp;
 
-            // Android 14/15/16 必须先启动 mediaProjection 前台服务，再获取 MediaProjection！
             startForegroundCompat("KeyWake 60FPS 硬件投屏待命中...");
 
             try {
@@ -138,11 +138,13 @@ public class ScreenCastService extends Service {
 
                 sRunning = true;
                 lastOrientation = getResources().getConfiguration().orientation;
-                startEncoderPipeline();
+                reconfigureEncoderInPlace();
+                startBackgroundBeaconWatcher();
+
                 if (!targetIp.isEmpty()) {
                     connectToHost(targetIp, targetPort, targetHost);
                 } else {
-                    updateState("硬件编码就绪 · 等待电脑插入 KeyWake U 盘...", "", targetPort, "");
+                    updateState("硬件编码就绪 · 插入 U 盘即自动绑定本次演讲...", "", targetPort, "");
                 }
             } catch (Exception e) {
                 updateState("启动失败：" + e.getMessage(), "", targetPort, "");
@@ -152,108 +154,152 @@ public class ScreenCastService extends Service {
         return START_STICKY;
     }
 
+    /** 后台持续监听 U 盘信标：即使切去小红书/PPT 断线后也能自动重连当前在线电脑 */
+    private void startBackgroundBeaconWatcher() {
+        if (bgBeaconListener != null) return;
+        bgBeaconListener = new BeaconListener(this, host -> {
+            if (!sRunning || mediaProjection == null) return;
+            WsClient c = wsClient;
+            if ((c == null || !c.isConnected()) && !connecting) {
+                connectToHost(host.ip, host.port, host.host);
+            }
+        });
+        bgBeaconListener.start();
+    }
+
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         if (!sRunning || mediaProjection == null) return;
         if (newConfig.orientation != lastOrientation) {
             lastOrientation = newConfig.orientation;
-            // 横竖屏切换后延迟 220ms 重建 VirtualDisplay 与编码器，无缝同步电脑大屏比例
+            // 复用同一个 VirtualDisplay 做原地 resize + setSurface，Android 14/15/16 绝不断开！
             mainHandler.postDelayed(() -> {
                 if (!sRunning || mediaProjection == null) return;
-                stopEncoderPipeline();
-                startEncoderPipeline();
-            }, 220L);
+                reconfigureEncoderInPlace();
+                if (!sConnectedIp.isEmpty()) {
+                    updateState("● 已自适应旋屏 → " + targetHost + " (" + sEncW + "×" + sEncH + ")",
+                            targetIp, targetPort, targetHost);
+                }
+            }, 180L);
         }
     }
 
     private void connectToHost(String ip, int port, String hostName) {
+        if (connecting) return;
+        connecting = true;
         targetIp = ip;
         targetPort = port;
         targetHost = (hostName == null || hostName.isEmpty()) ? ip : hostName;
         new Thread(() -> {
-            if (wsClient != null) {
-                wsClient.close("switch host");
-                wsClient = null;
-            }
-            KeyIdentity id = KeyIdentity.load(this);
-            String path = "/ws/ingest?token=" + Uri.encode(id.sessionToken());
-            updateState("正在高速直连 " + targetHost + " (" + targetIp + ")...", targetIp, targetPort, targetHost);
-            WsClient client = new WsClient(targetIp, targetPort, path, new WsClient.Listener() {
-                @Override
-                public void onTextMessage(String text) {
-                    if (text != null && text.contains("req_keyframe")) {
-                        requestSyncFrame();
-                    }
-                }
-
-                @Override
-                public void onClosed(String reason) {
-                    if (sRunning) {
-                        updateState("电脑已断开 · 继续待命监听 U 盘...", "", targetPort, "");
-                    }
-                }
-            });
             try {
+                if (wsClient != null) {
+                    wsClient.close("switch host");
+                    wsClient = null;
+                }
+                KeyIdentity id = KeyIdentity.load(this);
+                String path = "/ws/ingest?token=" + Uri.encode(id.sessionToken());
+                updateState("正在高速直连 " + targetHost + " (" + targetIp + ")...", "", targetPort, targetHost);
+                WsClient client = new WsClient(targetIp, targetPort, path, new WsClient.Listener() {
+                    @Override
+                    public void onTextMessage(String text) {
+                        if (text != null && text.contains("req_keyframe")) {
+                            requestSyncFrame();
+                        }
+                    }
+
+                    @Override
+                    public void onClosed(String reason) {
+                        if (sRunning) {
+                            updateState("演讲电脑已断开 · 自动监听 U 盘重连中...", "", targetPort, "");
+                        }
+                    }
+                });
                 client.connect();
                 wsClient = client;
-                updateState("● 正在 60FPS 硬件投屏 → " + targetHost + " (" + sEncW + "×" + sEncH + ")",
+                updateState("● 正在 60FPS " + (sUltraMode ? "原生 3K" : "极速 1.6K")
+                        + " 投屏 → " + targetHost + " (" + sEncW + "×" + sEncH + ")",
                         targetIp, targetPort, targetHost);
                 startForegroundCompat("正在 60FPS 投屏 → " + targetHost);
-                // 立即补发配置帧与强制关键帧，电脑大屏 0.05 秒出图
                 byte[] cfg = lastConfigPacket;
                 if (cfg != null) {
                     try { client.sendBinary(cfg, 0, cfg.length); } catch (Exception ignored) {}
                 }
                 requestSyncFrame();
             } catch (Exception e) {
-                updateState("连接 " + targetIp + ":" + targetPort + " 失败：" + e.getMessage(), "", targetPort, "");
+                updateState("连接 " + targetIp + ":" + targetPort + " 失败（" + e.getMessage() + "），等待重连...",
+                        "", targetPort, "");
+            } finally {
+                connecting = false;
             }
         }, "KeyWake-ConnectHost").start();
     }
 
-    private void startEncoderPipeline() {
-        WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
-        DisplayMetrics dm = new DisplayMetrics();
-        wm.getDefaultDisplay().getRealMetrics(dm);
-        int rawW = dm.widthPixels;
-        int rawH = dm.heightPixels;
-        int dpi = dm.densityDpi;
-
-        // 原生 3K 超清档保留 1:1 原生分辨率（OPPO Pad Mini 2520x1680，零缩放糊边！），极速档 1680px
-        int maxEdge = sUltraMode ? 2560 : 1680;
-        int bitrate = sUltraMode ? 24_000_000 : 12_000_000;
-        float scale = Math.min(1f, (float) maxEdge / Math.max(rawW, rawH));
-        int encW = align16(Math.round(rawW * scale));
-        int encH = align16(Math.round(rawH * scale));
-        sEncW = encW;
-        sEncH = encH;
-
-        try {
-            MediaFormat fmt = buildAvcFormat(encW, encH, bitrate, true);
-            codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
-            try {
-                codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-            } catch (Exception fallbackEx) {
-                // 极少数机型不支持 High Profile 5.1 时自动优雅降级标准配置
-                codec.release();
-                codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
-                fmt = buildAvcFormat(encW, encH, bitrate, false);
-                codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+    /**
+     * 核心：原地重建 MediaCodec 并复用同一个 VirtualDisplay (resize + setSurface)，
+     * 避免 Android 14+ 重复调用 createVirtualDisplay 导致 MediaProjection 被系统强杀断开。
+     */
+    private void reconfigureEncoderInPlace() {
+        synchronized (pipelineLock) {
+            // 1. 先停掉旧编码器与旧 Surface（但绝不释放 virtualDisplay！）
+            encoding = false;
+            try { if (encodeThread != null) encodeThread.join(450); } catch (Exception ignored) {}
+            encodeThread = null;
+            if (virtualDisplay != null) {
+                try { virtualDisplay.setSurface(null); } catch (Exception ignored) {}
             }
-            inputSurface = codec.createInputSurface();
-            codec.start();
+            try { if (codec != null) { codec.stop(); codec.release(); } } catch (Exception ignored) {}
+            codec = null;
+            try { if (inputSurface != null) inputSurface.release(); } catch (Exception ignored) {}
+            inputSurface = null;
 
-            virtualDisplay = mediaProjection.createVirtualDisplay(
-                    "KeyWakeCast", encW, encH, dpi,
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                    inputSurface, null, null);
+            // 2. 读取旋转后的真实屏幕宽高并 16 字节对齐
+            WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+            DisplayMetrics dm = new DisplayMetrics();
+            wm.getDefaultDisplay().getRealMetrics(dm);
+            int rawW = dm.widthPixels;
+            int rawH = dm.heightPixels;
+            int dpi = dm.densityDpi;
 
-            encoding = true;
-            encodeThread = new Thread(() -> encodeLoop(encW, encH), "KeyWake-H264Encoder");
-            encodeThread.start();
-        } catch (Exception e) {
-            updateState("硬件编码初始化失败：" + e.getMessage(), "", targetPort, "");
+            int maxEdge = sUltraMode ? 2560 : 1680;
+            int bitrate = sUltraMode ? 24_000_000 : 12_000_000;
+            float scale = Math.min(1f, (float) maxEdge / Math.max(rawW, rawH));
+            int encW = align16(Math.round(rawW * scale));
+            int encH = align16(Math.round(rawH * scale));
+            sEncW = encW;
+            sEncH = encH;
+
+            try {
+                MediaFormat fmt = buildAvcFormat(encW, encH, bitrate, true);
+                codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+                try {
+                    codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                } catch (Exception fallbackEx) {
+                    codec.release();
+                    codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+                    fmt = buildAvcFormat(encW, encH, bitrate, false);
+                    codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                }
+                inputSurface = codec.createInputSurface();
+                codec.start();
+
+                if (virtualDisplay == null) {
+                    virtualDisplay = mediaProjection.createVirtualDisplay(
+                            "KeyWakeCast", encW, encH, dpi,
+                            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                            inputSurface, null, null);
+                } else {
+                    // 原地热切换尺寸与输出 Surface，MediaProjection 100% 不断开！
+                    virtualDisplay.resize(encW, encH, dpi);
+                    virtualDisplay.setSurface(inputSurface);
+                }
+
+                encoding = true;
+                encodeThread = new Thread(() -> encodeLoop(encW, encH), "KeyWake-H264Encoder");
+                encodeThread.start();
+            } catch (Exception e) {
+                updateState("编码器重建失败：" + e.getMessage(), "", targetPort, "");
+            }
         }
     }
 
@@ -265,7 +311,6 @@ public class ScreenCastService extends Service {
         fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
         fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
         if (Build.VERSION.SDK_INT >= 29) {
-            // 强制零 B 帧：消灭 33~50ms 编码重排延迟，画面滑动极致跟手！
             fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
         }
         if (Build.VERSION.SDK_INT >= 30) {
@@ -274,7 +319,6 @@ public class ScreenCastService extends Service {
         fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, 60);
         fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 1_000_000L);
         if (highProfile) {
-            // High Profile 开启 CABAC 与 8x8 DCT，文字/PPT 公式边缘锐利度大幅提升
             fmt.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh);
             fmt.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel51);
         }
@@ -355,21 +399,23 @@ public class ScreenCastService extends Service {
         }
     }
 
-    private void stopEncoderPipeline() {
-        encoding = false;
-        try { if (encodeThread != null) encodeThread.join(400); } catch (Exception ignored) {}
-        encodeThread = null;
-        try { if (virtualDisplay != null) virtualDisplay.release(); } catch (Exception ignored) {}
-        virtualDisplay = null;
-        try { if (codec != null) { codec.stop(); codec.release(); } } catch (Exception ignored) {}
-        codec = null;
-        try { if (inputSurface != null) inputSurface.release(); } catch (Exception ignored) {}
-        inputSurface = null;
-    }
-
     private void stopAllAndFinish() {
         sRunning = false;
-        stopEncoderPipeline();
+        if (bgBeaconListener != null) {
+            bgBeaconListener.stop();
+            bgBeaconListener = null;
+        }
+        synchronized (pipelineLock) {
+            encoding = false;
+            try { if (encodeThread != null) encodeThread.join(400); } catch (Exception ignored) {}
+            encodeThread = null;
+            try { if (virtualDisplay != null) virtualDisplay.release(); } catch (Exception ignored) {}
+            virtualDisplay = null;
+            try { if (codec != null) { codec.stop(); codec.release(); } } catch (Exception ignored) {}
+            codec = null;
+            try { if (inputSurface != null) inputSurface.release(); } catch (Exception ignored) {}
+            inputSurface = null;
+        }
         if (wsClient != null) {
             wsClient.close("stopped");
             wsClient = null;

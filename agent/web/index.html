@@ -399,6 +399,7 @@ function handleBinaryPacket(buf) {
     curH = view.getUint16(3, false);
     cachedConfig = bytes.slice(5);
     initDecoder(parseAvcCodecString(cachedConfig));
+    requestSync();
     return;
   }
   if (tag === 0x11 && bytes.length > 10) {
