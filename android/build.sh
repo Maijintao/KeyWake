@@ -53,6 +53,6 @@ if [ "${1:-}" = "--install" ]; then
   if [ -n "$SERIAL" ]; then
     adb -s "$SERIAL" install -r "$OUT_APK"
   else
-    echo "提示：未检测到 USB ADB 设备，APK 已生成于 $OUT_APK，可直接用 LocalSend 传至平板安装。"
+    echo "提示：未检测到 USB ADB 设备，APK 已生成于 ${OUT_APK}，可直接用 LocalSend 传至平板安装。"
   fi
 fi

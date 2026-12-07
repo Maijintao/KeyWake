@@ -2,469 +2,407 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
-<meta name="apple-mobile-web-app-capable" content="yes" />
-<meta name="mobile-web-app-capable" content="yes" />
-<title>KeyWake Console</title>
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>KeyWake · Pad 实时大屏投屏</title>
 <style>
 :root {
-  --bg: #0E0F12;
-  --panel: rgba(24, 25, 30, 0.92);
-  --card: #1F2026;
+  --bg: #08090B;
+  --panel: rgba(20, 21, 26, 0.88);
+  --card: #1C1D24;
   --red: #F21E18;
   --text: #F2F2F5;
   --muted: #8E909A;
-  --border: rgba(255,255,255,0.09);
+  --border: rgba(255,255,255,0.10);
 }
-* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; }
+* { box-sizing: border-box; user-select: none; }
 html, body {
   margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
   background: var(--bg); color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif;
 }
+
+/* 全屏画布舞台 */
 #stage {
   position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
-  touch-action: none; background: #090A0C;
+  background: #000;
 }
-#screen {
-  max-width: 100%; max-height: 100%; object-fit: contain; display: block;
-  box-shadow: 0 0 40px rgba(0,0,0,0.65);
+#videoCanvas {
+  max-width: 100vw; max-height: 100vh; object-fit: contain; display: block;
 }
-#laserLayer {
-  position: fixed; inset: 0; pointer-events: none; z-index: 5;
+
+/* 等待 Pad 自动认主时的 Nothing 黑红工业待命页 */
+#waiting {
+  position: fixed; inset: 0; z-index: 10; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; background: #0B0C10;
+  transition: opacity 0.25s ease;
 }
-#hudTop {
-  position: fixed; top: 12px; left: 16px; right: 16px; z-index: 15;
-  display: flex; align-items: center; justify-content: space-between; pointer-events: none;
+#waiting.hidden { opacity: 0; pointer-events: none; }
+.radar {
+  width: 112px; height: 112px; border-radius: 50%; position: relative;
+  border: 1.5px solid rgba(242, 30, 24, 0.35); display: flex; align-items: center; justify-content: center;
+  margin-bottom: 28px;
 }
-.badge {
-  pointer-events: auto; display: inline-flex; align-items: center; gap: 8px;
-  padding: 7px 14px; border-radius: 999px; background: var(--panel);
-  border: 1px solid var(--border); backdrop-filter: blur(14px);
-  font-size: 12px; letter-spacing: 0.06em; color: var(--text);
+.radar::before {
+  content: ""; position: absolute; inset: -18px; border-radius: 50%;
+  border: 1px solid rgba(242, 30, 24, 0.16); animation: pulse 2.2s infinite ease-out;
 }
+.radar-core {
+  width: 24px; height: 24px; border-radius: 50%; background: var(--red);
+  box-shadow: 0 0 28px rgba(242, 30, 24, 0.85);
+}
+@keyframes pulse {
+  0% { transform: scale(0.85); opacity: 0.9; }
+  100% { transform: scale(1.45); opacity: 0; }
+}
+.wait-title {
+  font-size: 26px; font-weight: 700; letter-spacing: 0.22em; margin: 0 0 10px 0;
+}
+.wait-key {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 15px; color: var(--red); letter-spacing: 0.12em;
+  padding: 6px 16px; border-radius: 999px; background: rgba(242,30,24,0.12);
+  border: 1px solid rgba(242,30,24,0.3); margin-bottom: 16px;
+}
+.wait-sub {
+  font-size: 13.5px; color: var(--muted); text-align: center; line-height: 1.7;
+  max-width: 480px; padding: 0 20px;
+}
+
+/* 自动隐藏的极简悬浮顶栏（鼠标移动时显现，静止 3 秒自动隐形不挡答辩画面） */
+#hud {
+  position: fixed; top: 16px; left: 50%; transform: translateX(-50%); z-index: 25;
+  display: flex; align-items: center; gap: 10px; padding: 8px 14px;
+  border-radius: 999px; background: var(--panel); border: 1px solid var(--border);
+  backdrop-filter: blur(16px); transition: opacity 0.28s ease;
+}
+#hud.idle { opacity: 0; pointer-events: none; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
 .dot.live { background: var(--red); box-shadow: 0 0 10px var(--red); }
-
-#dock {
-  position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); z-index: 20;
-  display: flex; align-items: center; gap: 8px; padding: 8px 12px;
-  border-radius: 999px; background: var(--panel); border: 1px solid var(--border);
-  backdrop-filter: blur(16px); box-shadow: 0 10px 30px rgba(0,0,0,0.45);
-  max-width: calc(100vw - 24px); overflow-x: auto;
-}
+.stat { font-size: 12px; color: var(--text); letter-spacing: 0.05em; white-space: nowrap; }
+.stat.muted { color: var(--muted); }
 .btn {
-  border: none; border-radius: 999px; padding: 9px 14px;
-  background: var(--card); color: var(--text); font-size: 13px; font-weight: 600;
-  cursor: pointer; white-space: nowrap; transition: transform 0.08s, background 0.15s;
+  border: none; border-radius: 999px; padding: 7px 13px; background: var(--card);
+  color: var(--text); font-size: 12px; font-weight: 600; cursor: pointer;
 }
-.btn:active { transform: scale(0.95); }
-.btn.red { background: var(--red); color: #FFF; }
-.btn.active { background: var(--red); color: #FFF; }
+.btn:hover { background: #2A2C36; }
+.btn.red { background: var(--red); color: #fff; }
 
+/* 侧边极速文件收件箱（查看从 Pad 传过来的文件，或直接把电脑文件发给 Pad） */
 #drawer {
-  position: fixed; top: 0; right: 0; bottom: 0; width: min(440px, 90vw); z-index: 30;
-  background: #141519; border-left: 1px solid var(--border);
-  transform: translateX(102%); transition: transform 0.22s cubic-bezier(.2,.8,.2,1);
+  position: fixed; top: 0; right: 0; bottom: 0; width: 380px; z-index: 35;
+  background: #14151A; border-left: 1px solid var(--border);
+  transform: translateX(102%); transition: transform 0.22s ease;
   display: flex; flex-direction: column;
 }
 #drawer.open { transform: translateX(0); }
-.drawer-head {
+.d-head {
   padding: 16px 18px; display: flex; align-items: center; justify-content: space-between;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--border); font-weight: 700; font-size: 14px; letter-spacing: 0.08em;
 }
-.drawer-head h3 { margin: 0; font-size: 15px; letter-spacing: 0.08em; }
-.roots {
-  display: flex; gap: 6px; padding: 10px 14px; overflow-x: auto;
-  border-bottom: 1px solid var(--border);
-}
-.chip {
-  padding: 6px 11px; border-radius: 999px; background: var(--card);
-  color: var(--text); font-size: 12px; border: 1px solid var(--border);
-  cursor: pointer; white-space: nowrap;
-}
-.pathbar {
-  padding: 8px 16px; font-size: 11px; color: var(--muted);
-  word-break: break-all; border-bottom: 1px solid var(--border);
-  display: flex; justify-content: space-between; align-items: center; gap: 8px;
-}
-.upload-bar {
-  padding: 10px 14px; display: flex; gap: 8px; border-bottom: 1px solid var(--border);
-}
-.filelist { flex: 1; overflow-y: auto; padding: 8px 12px; }
+.d-body { flex: 1; overflow-y: auto; padding: 12px; }
 .fitem {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  padding: 11px 12px; border-radius: 12px; margin-bottom: 6px;
-  background: rgba(255,255,255,0.03); border: 1px solid transparent;
+  padding: 10px 12px; border-radius: 10px; background: rgba(255,255,255,0.04);
+  margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; gap: 8px;
 }
-.fitem:active { background: rgba(255,255,255,0.08); }
 .fname { font-size: 13px; word-break: break-all; }
 .fmeta { font-size: 11px; color: var(--muted); margin-top: 2px; }
-.factions { display: flex; gap: 6px; flex-shrink: 0; }
-.mini-btn {
-  border: none; border-radius: 8px; padding: 6px 10px; font-size: 11.5px;
-  background: var(--card); color: var(--text); cursor: pointer;
-}
-.mini-btn.red { background: var(--red); color: #fff; }
 
 #toast {
-  position: fixed; top: 58px; left: 50%; transform: translateX(-50%); z-index: 50;
-  padding: 8px 16px; border-radius: 999px; background: rgba(242,30,24,0.92);
-  color: #fff; font-size: 12.5px; font-weight: 600; opacity: 0; pointer-events: none;
-  transition: opacity 0.2s;
+  position: fixed; bottom: 26px; left: 50%; transform: translateX(-50%); z-index: 50;
+  padding: 9px 18px; border-radius: 999px; background: rgba(242,30,24,0.92);
+  color: #fff; font-size: 13px; font-weight: 600; opacity: 0; transition: opacity 0.2s;
+  pointer-events: none;
 }
 #toast.show { opacity: 1; }
 </style>
 </head>
 <body>
 <div id="stage">
-  <img id="screen" alt="KeyWake Stream" draggable="false" />
-</div>
-<canvas id="laserLayer"></canvas>
-
-<div id="hudTop">
-  <div class="badge"><span id="stDot" class="dot"></span><span id="stText">KEYWAKE · 连接中</span></div>
-  <div class="badge" id="fpsBadge">-- FPS</div>
+  <canvas id="videoCanvas"></canvas>
 </div>
 
-<div id="dock">
-  <button class="btn" onclick="sendKey('left')">◀ 上页</button>
-  <button class="btn red" onclick="sendKey('right')">下页 ▶</button>
-  <button class="btn" id="btnLaser" onclick="toggleLaser()">● 激光笔</button>
-  <button class="btn" onclick="sendKey('f5')">▶ 放映</button>
-  <button class="btn" onclick="sendKey('esc')">ESC</button>
-  <button class="btn" onclick="syncClip()">📋 剪贴板</button>
-  <button class="btn" onclick="openDrawer()">⇄ 文件传输</button>
-  <button class="btn" onclick="promptText()">⌨ 输入</button>
+<div id="waiting">
+  <div class="radar"><div class="radar-core"></div></div>
+  <h1 class="wait-title">KEYWAKE</h1>
+  <div class="wait-key" id="waitKey">KEY · LOADING</div>
+  <div class="wait-sub" id="waitSub">
+    正在向局域网广播专属认主信标...<br/>
+    打开 OPPO Pad Mini 上的 KeyWake，1 秒自动投射 60FPS 超清画面。
+  </div>
+</div>
+
+<div id="hud">
+  <span class="dot" id="stDot"></span>
+  <span class="stat" id="stText">WAITING</span>
+  <span class="stat muted" id="metaText">-- · -- FPS</span>
+  <button class="btn red" onclick="toggleFullscreen()">⛶ 全屏演示</button>
+  <button class="btn" onclick="requestSync()">↻ 刷新画质</button>
+  <button class="btn" onclick="toggleDrawer()">⇄ 文件收件箱</button>
 </div>
 
 <aside id="drawer">
-  <div class="drawer-head">
-    <h3>● KEYWAKE FILES</h3>
-    <button class="mini-btn" onclick="closeDrawer()">关闭</button>
+  <div class="d-head">
+    <span>● 已接收文件（电脑桌面）</span>
+    <button class="btn" onclick="toggleDrawer()">关闭</button>
   </div>
-  <div class="roots" id="rootsBar"></div>
-  <div class="upload-bar">
-    <input type="file" id="fileInput" multiple style="display:none" />
-    <button class="btn red" style="flex:1;padding:9px 10px" onclick="triggerUpload(true)">⬆ 传到电脑并打开</button>
-    <button class="btn" style="flex:1;padding:9px 10px" onclick="triggerUpload(false)">⬆ 仅传到当前目录</button>
-  </div>
-  <div class="pathbar">
-    <span id="curPath">/</span>
-    <button class="mini-btn" onclick="goParent()">上级</button>
-  </div>
-  <div class="filelist" id="fileList"></div>
+  <div class="d-body" id="inboxList"></div>
 </aside>
 
 <div id="toast"></div>
 
 <script>
 const params = new URLSearchParams(location.search);
-const TOKEN = params.get('token') || localStorage.getItem('kw_token') || '';
-if (TOKEN) localStorage.setItem('kw_token', TOKEN);
+const TOKEN = params.get('token') || '';
 
-const imgEl = document.getElementById('screen');
+const canvas = document.getElementById('videoCanvas');
+const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+const waitingEl = document.getElementById('waiting');
+const hudEl = document.getElementById('hud');
 const stDot = document.getElementById('stDot');
 const stText = document.getElementById('stText');
-const fpsBadge = document.getElementById('fpsBadge');
-const laserCanvas = document.getElementById('laserLayer');
-const lctx = laserCanvas.getContext('2d');
+const metaText = document.getElementById('metaText');
 
 let ws = null;
-let lastBlobUrl = null;
-let frameCount = 0;
-let laserMode = false;
-let laserTrail = [];
-let curDir = '';
-let parentDir = '';
-let uploadAutoOpen = true;
+let decoder = null;
+let configuredCodec = '';
+let cachedConfig = null; // 缓存最新 SPS/PPS Annex-B 字节
+let gotKeyframe = false;
+let fpsCount = 0;
+let curW = 0, curH = 0;
+let idleTimer = null;
 
 function toast(msg) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.classList.add('show');
-  clearTimeout(window._tt);
-  window._tt = setTimeout(() => el.classList.remove('show'), 2000);
+  clearTimeout(window._t);
+  window._t = setTimeout(() => el.classList.remove('show'), 2200);
 }
 
-function resizeLaser() {
-  laserCanvas.width = window.innerWidth;
-  laserCanvas.height = window.innerHeight;
+// 鼠标静止 2.5 秒自动隐藏 HUD，答辩投影 100% 干净无遮挡
+function wakeHud() {
+  hudEl.classList.remove('idle');
+  clearTimeout(idleTimer);
+  if (waitingEl.classList.contains('hidden')) {
+    idleTimer = setTimeout(() => hudEl.classList.add('idle'), 2500);
+  }
 }
-window.addEventListener('resize', resizeLaser);
-resizeLaser();
+window.addEventListener('mousemove', wakeHud);
+window.addEventListener('click', wakeHud);
+
+// 双击画面快速切全屏
+document.getElementById('stage').addEventListener('dblclick', toggleFullscreen);
+
+function toggleFullscreen() {
+  if (!document.fullscreenElement) {
+    document.documentElement.requestFullscreen().catch(() => {});
+  } else {
+    document.exitFullscreen().catch(() => {});
+  }
+}
 
 setInterval(() => {
-  fpsBadge.textContent = frameCount + ' FPS';
-  frameCount = 0;
+  if (curW > 0) {
+    metaText.textContent = `${curW}×${curH} · ${fpsCount} FPS · HW H.264`;
+  }
+  fpsCount = 0;
 }, 1000);
 
-function drawLaserLoop() {
-  lctx.clearRect(0, 0, laserCanvas.width, laserCanvas.height);
-  const now = performance.now();
-  laserTrail = laserTrail.filter(pt => now - pt.t < 900);
-  if (laserTrail.length > 1) {
-    lctx.lineCap = 'round';
-    lctx.lineJoin = 'round';
-    for (let i = 1; i < laserTrail.length; i++) {
-      const a = Math.max(0, 1 - (now - laserTrail[i].t) / 900);
-      lctx.strokeStyle = `rgba(242, 30, 24, ${a * 0.9})`;
-      lctx.lineWidth = 4.5 * a + 1.5;
-      lctx.beginPath();
-      lctx.moveTo(laserTrail[i-1].x, laserTrail[i-1].y);
-      lctx.lineTo(laserTrail[i].x, laserTrail[i].y);
-      lctx.stroke();
+// 从 Annex-B SPS 字节提取标准 avc1.PPCCLL 编解码字符串
+function parseAvcCodecString(annexB) {
+  for (let i = 0; i < annexB.length - 6; i++) {
+    let start = -1;
+    if (annexB[i] === 0 && annexB[i+1] === 0 && annexB[i+2] === 1) start = i + 3;
+    else if (annexB[i] === 0 && annexB[i+1] === 0 && annexB[i+2] === 0 && annexB[i+3] === 1) start = i + 4;
+    if (start > 0 && (annexB[start] & 0x1F) === 7 && start + 3 < annexB.length) {
+      const hex = (b) => b.toString(16).padStart(2, '0');
+      return `avc1.${hex(annexB[start+1])}${hex(annexB[start+2])}${hex(annexB[start+3])}`;
     }
-    const last = laserTrail[laserTrail.length - 1];
-    lctx.fillStyle = '#F21E18';
-    lctx.shadowColor = '#F21E18';
-    lctx.shadowBlur = 16;
-    lctx.beginPath();
-    lctx.arc(last.x, last.y, 7, 0, Math.PI * 2);
-    lctx.fill();
-    lctx.shadowBlur = 0;
   }
-  requestAnimationFrame(drawLaserLoop);
+  return 'avc1.64002a';
 }
-drawLaserLoop();
 
-function connectWS() {
+function initDecoder(codecStr) {
+  if (typeof VideoDecoder === 'undefined') {
+    toast('当前浏览器不支持 WebCodecs 硬件解码，请用 Chrome 或 Edge 打开');
+    return;
+  }
+  if (decoder) {
+    try { decoder.close(); } catch (_) {}
+  }
+  configuredCodec = codecStr;
+  gotKeyframe = false;
+  decoder = new VideoDecoder({
+    output: (frame) => {
+      const fw = frame.displayWidth;
+      const fh = frame.displayHeight;
+      if (canvas.width !== fw || canvas.height !== fh) {
+        canvas.width = fw;
+        canvas.height = fh;
+        curW = fw;
+        curH = fh;
+      }
+      ctx.drawImage(frame, 0, 0, fw, fh);
+      frame.close();
+      fpsCount++;
+      if (!waitingEl.classList.contains('hidden')) {
+        waitingEl.classList.add('hidden');
+        stDot.classList.add('live');
+        stText.textContent = 'LIVE · OPPO PAD MINI';
+        wakeHud();
+      }
+    },
+    error: (err) => {
+      console.error('VideoDecoder error:', err);
+      gotKeyframe = false;
+      requestSync();
+    }
+  });
+  decoder.configure({
+    codec: codecStr,
+    optimizeForLatency: true,
+    hardwareAcceleration: 'prefer-hardware'
+  });
+}
+
+function concatBytes(a, b) {
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
+}
+
+function handleBinaryPacket(buf) {
+  const bytes = new Uint8Array(buf);
+  if (bytes.length < 5) return;
+  const tag = bytes[0];
+
+  if (tag === 0x10) {
+    // [0x10][u16 w][u16 h][Annex-B SPS+PPS]
+    const view = new DataView(buf);
+    curW = view.getUint16(1, false);
+    curH = view.getUint16(3, false);
+    cachedConfig = bytes.slice(5);
+    const codecStr = parseAvcCodecString(cachedConfig);
+    initDecoder(codecStr);
+    return;
+  }
+
+  if (tag === 0x11 && bytes.length > 10) {
+    // [0x11][u8 flags][u64 ptsUs][Annex-B H.264 frame]
+    if (!decoder || decoder.state !== 'configured') return;
+    const flags = bytes[1];
+    const isKey = (flags & 1) !== 0;
+    const view = new DataView(buf);
+    const ptsHi = view.getUint32(2, false);
+    const ptsLo = view.getUint32(6, false);
+    const ptsUs = ptsHi * 4294967296 + ptsLo;
+    let nal = bytes.subarray(10);
+
+    if (!gotKeyframe) {
+      if (!isKey) return;
+      gotKeyframe = true;
+    }
+
+    // 关键帧前自动拼入 SPS/PPS，确保 100% 随时可解、切换不花屏
+    let chunkData = nal;
+    if (isKey && cachedConfig) {
+      chunkData = concatBytes(cachedConfig, nal);
+    }
+
+    // 丢帧防积压：若解码队列积压超过 3 帧，跳掉非关键帧保持绝对低延迟
+    if (decoder.decodeQueueSize > 3 && !isKey) return;
+
+    try {
+      decoder.decode(new EncodedVideoChunk({
+        type: isKey ? 'key' : 'delta',
+        timestamp: ptsUs,
+        data: chunkData
+      }));
+    } catch (e) {
+      gotKeyframe = false;
+      requestSync();
+    }
+  }
+}
+
+function requestSync() {
+  if (ws && ws.readyState === 1) {
+    ws.send(JSON.stringify({ type: 'req_keyframe' }));
+  }
+}
+
+function connectViewWS() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const url = `${proto}://${location.host}/ws/control?token=${encodeURIComponent(TOKEN)}`;
-  ws = new WebSocket(url);
+  ws = new WebSocket(`${proto}://${location.host}/ws/view?token=${encodeURIComponent(TOKEN)}`);
   ws.binaryType = 'arraybuffer';
   ws.onopen = () => {
-    stDot.classList.add('live');
-    stText.textContent = 'KEYWAKE · 已接管';
+    requestSync();
   };
   ws.onclose = () => {
     stDot.classList.remove('live');
-    stText.textContent = 'KEYWAKE · 重连中...';
-    setTimeout(connectWS, 1500);
+    stText.textContent = '重连中...';
+    setTimeout(connectViewWS, 1200);
   };
   ws.onmessage = (ev) => {
     if (ev.data instanceof ArrayBuffer) {
-      const bytes = new Uint8Array(ev.data);
-      if (bytes.length > 6 && bytes[0] === 1) {
-        const blob = new Blob([bytes.subarray(6)], { type: 'image/jpeg' });
-        const nextUrl = URL.createObjectURL(blob);
-        imgEl.onload = () => {
-          if (lastBlobUrl) URL.revokeObjectURL(lastBlobUrl);
-          lastBlobUrl = nextUrl;
-        };
-        imgEl.src = nextUrl;
-        frameCount++;
-      }
+      handleBinaryPacket(ev.data);
+    } else if (typeof ev.data === 'string') {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'pad_disconnected') {
+          waitingEl.classList.remove('hidden');
+          stDot.classList.remove('live');
+          stText.textContent = 'WAITING';
+          gotKeyframe = false;
+        } else if (msg.type === 'file_received') {
+          toast('收到来自 Pad 的文件：' + msg.name);
+          if (document.getElementById('drawer').classList.contains('open')) loadInbox();
+        }
+      } catch (_) {}
     }
   };
 }
-connectWS();
 
-function sendEv(obj) {
-  if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
-}
-function sendKey(k) {
-  sendEv({ type: 'key', key: k });
-}
-function toggleLaser() {
-  laserMode = !laserMode;
-  document.getElementById('btnLaser').classList.toggle('active', laserMode);
-  toast(laserMode ? '激光笔批注已开启' : '已切回精准触控');
-}
-
-function normCoords(clientX, clientY) {
-  const rect = imgEl.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) return null;
-  const x = (clientX - rect.left) / rect.width;
-  const y = (clientY - rect.top) / rect.height;
-  return { x: Math.max(0, Math.min(1, x)), y: Math.max(0, Math.min(1, y)) };
-}
-
-let pointers = new Map();
-let downPt = null, downTime = 0, dragging = false, lastScrollY = 0;
-
-const stage = document.getElementById('stage');
-stage.addEventListener('pointerdown', (e) => {
-  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-  if (pointers.size === 2) {
-    const arr = [...pointers.values()];
-    lastScrollY = (arr[0].y + arr[1].y) * 0.5;
-    dragging = false;
-    return;
-  }
-  const nc = normCoords(e.clientX, e.clientY);
-  if (!nc) return;
-  if (laserMode) {
-    laserTrail.push({ x: e.clientX, y: e.clientY, t: performance.now() });
-    sendEv({ type: 'move', x: nc.x, y: nc.y });
-    return;
-  }
-  downPt = { x: e.clientX, y: e.clientY, nx: nc.x, ny: nc.y };
-  downTime = performance.now();
-  dragging = false;
-  sendEv({ type: 'move', x: nc.x, y: nc.y });
-});
-
-stage.addEventListener('pointermove', (e) => {
-  if (!pointers.has(e.pointerId)) return;
-  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-  if (pointers.size === 2) {
-    const arr = [...pointers.values()];
-    const midY = (arr[0].y + arr[1].y) * 0.5;
-    const dy = (midY - lastScrollY) / 14;
-    if (Math.abs(dy) >= 0.4) {
-      sendEv({ type: 'scroll', dy: dy, dx: 0 });
-      lastScrollY = midY;
-    }
-    return;
-  }
-  const nc = normCoords(e.clientX, e.clientY);
-  if (!nc) return;
-  if (laserMode) {
-    laserTrail.push({ x: e.clientX, y: e.clientY, t: performance.now() });
-    sendEv({ type: 'move', x: nc.x, y: nc.y });
-    return;
-  }
-  if (downPt && !dragging && Math.hypot(e.clientX - downPt.x, e.clientY - downPt.y) > 10) {
-    dragging = true;
-    sendEv({ type: 'down', x: downPt.nx, y: downPt.ny });
-  }
-  if (dragging) sendEv({ type: 'move', x: nc.x, y: nc.y });
-});
-
-stage.addEventListener('pointerup', (e) => {
-  pointers.delete(e.pointerId);
-  if (laserMode) return;
-  const nc = normCoords(e.clientX, e.clientY);
-  if (dragging && nc) {
-    sendEv({ type: 'up', x: nc.x, y: nc.y });
-  } else if (downPt && nc) {
-    const dt = performance.now() - downTime;
-    if (dt > 480) sendEv({ type: 'rclick', x: nc.x, y: nc.y });
-    else sendEv({ type: 'click', x: nc.x, y: nc.y });
-  }
-  downPt = null;
-  dragging = false;
-});
-
-async function apiFetch(url, opts = {}) {
-  opts.headers = Object.assign({ 'X-KeyWake-Token': TOKEN }, opts.headers || {});
-  return fetch(url, opts);
-}
-
-async function syncClip() {
+async function loadInfo() {
   try {
-    const res = await apiFetch('/api/clipboard');
+    const res = await fetch('/api/info?token=' + encodeURIComponent(TOKEN));
+    const d = await res.json();
+    document.getElementById('waitKey').textContent = `KEY · ${d.key_id} · ${(d.ips && d.ips[0]) || '127.0.0.1'}:${d.port}`;
+  } catch (_) {}
+}
+
+function toggleDrawer() {
+  const el = document.getElementById('drawer');
+  el.classList.toggle('open');
+  if (el.classList.contains('open')) loadInbox();
+}
+
+async function loadInbox() {
+  try {
+    const res = await fetch('/api/fs/list?token=' + encodeURIComponent(TOKEN));
     const data = await res.json();
-    const text = prompt('电脑当前剪贴板（直接修改点确定可写回电脑）：', data.text || '');
-    if (text !== null) {
-      await apiFetch('/api/clipboard', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text })
-      });
-      toast('剪贴板已同步到电脑');
-    }
-  } catch (e) { toast('剪贴板同步失败'); }
-}
-
-function promptText() {
-  const txt = prompt('输入要发送到电脑的文字：');
-  if (txt) sendEv({ type: 'text', text: txt });
-}
-
-async function openDrawer() {
-  document.getElementById('drawer').classList.add('open');
-  const res = await apiFetch('/api/fs/roots');
-  const data = await res.json();
-  const bar = document.getElementById('rootsBar');
-  bar.innerHTML = '';
-  (data.roots || []).forEach(r => {
-    const b = document.createElement('button');
-    b.className = 'chip';
-    b.textContent = r.label;
-    b.onclick = () => loadDir(r.path);
-    bar.appendChild(b);
-  });
-  if (!curDir && data.roots && data.roots.length > 0) loadDir(data.roots[0].path);
-}
-function closeDrawer() { document.getElementById('drawer').classList.remove('open'); }
-function goParent() { if (parentDir) loadDir(parentDir); }
-
-function fmtSize(n) {
-  if (n < 1024) return n + ' B';
-  if (n < 1048576) return (n/1024).toFixed(1) + ' KB';
-  if (n < 1073741824) return (n/1048576).toFixed(1) + ' MB';
-  return (n/1073741824).toFixed(2) + ' GB';
-}
-
-async function loadDir(p) {
-  const res = await apiFetch('/api/fs/list?path=' + encodeURIComponent(p));
-  if (!res.ok) { toast('无法打开该目录'); return; }
-  const data = await res.json();
-  curDir = data.path;
-  parentDir = data.parent || '';
-  document.getElementById('curPath').textContent = curDir;
-  const list = document.getElementById('fileList');
-  list.innerHTML = '';
-  (data.items || []).forEach(it => {
-    const row = document.createElement('div');
-    row.className = 'fitem';
-    const left = document.createElement('div');
-    left.style.flex = '1';
-    left.innerHTML = `<div class="fname">${it.is_dir ? '📁 ' : '📄 '}${it.name}</div>` +
-      `<div class="fmeta">${it.is_dir ? '文件夹' : fmtSize(it.size)}</div>`;
-    if (it.is_dir) {
-      row.onclick = () => loadDir(it.path);
-      row.appendChild(left);
-    } else {
-      row.appendChild(left);
-      const act = document.createElement('div');
-      act.className = 'factions';
-      const bOpen = document.createElement('button');
-      bOpen.className = 'mini-btn';
-      bOpen.textContent = '电脑打开';
-      bOpen.onclick = async (e) => {
-        e.stopPropagation();
-        await apiFetch('/api/fs/open?path=' + encodeURIComponent(it.path), { method: 'POST' });
-        toast('已在电脑打开 ' + it.name);
+    const box = document.getElementById('inboxList');
+    box.innerHTML = '';
+    (data.items || []).filter(i => !i.is_dir).slice(0, 30).forEach(it => {
+      const row = document.createElement('div');
+      row.className = 'fitem';
+      row.innerHTML = `<div><div class="fname">📄 ${it.name}</div><div class="fmeta">${(it.size/1024).toFixed(1)} KB</div></div>`;
+      const btn = document.createElement('button');
+      btn.className = 'btn red';
+      btn.textContent = '打开';
+      btn.onclick = async () => {
+        await fetch('/api/fs/open?path=' + encodeURIComponent(it.path) + '&token=' + encodeURIComponent(TOKEN), { method: 'POST' });
+        toast('已打开 ' + it.name);
       };
-      const bDl = document.createElement('button');
-      bDl.className = 'mini-btn red';
-      bDl.textContent = '下载';
-      bDl.onclick = (e) => {
-        e.stopPropagation();
-        location.href = `/api/fs/download?path=${encodeURIComponent(it.path)}&token=${encodeURIComponent(TOKEN)}`;
-      };
-      act.appendChild(bOpen);
-      act.appendChild(bDl);
-      row.appendChild(act);
-    }
-    list.appendChild(row);
-  });
+      row.appendChild(btn);
+      box.appendChild(row);
+    });
+  } catch (_) {}
 }
 
-function triggerUpload(autoOpen) {
-  uploadAutoOpen = autoOpen;
-  const fi = document.getElementById('fileInput');
-  fi.value = '';
-  fi.click();
-}
-document.getElementById('fileInput').addEventListener('change', async (e) => {
-  const files = e.target.files;
-  if (!files || files.length === 0) return;
-  const fd = new FormData();
-  for (const f of files) fd.append('file', f, f.name);
-  toast('正在极速上传到电脑...');
-  const url = `/api/fs/upload?dir=${encodeURIComponent(curDir)}&open=${uploadAutoOpen ? '1' : '0'}`;
-  const res = await apiFetch(url, { method: 'POST', body: fd });
-  if (res.ok) {
-    toast(uploadAutoOpen ? '已传到电脑并打开！' : '上传完成');
-    if (curDir) loadDir(curDir);
-  } else {
-    toast('上传失败');
-  }
-});
+loadInfo();
+connectViewWS();
 </script>
 </body>
 </html>

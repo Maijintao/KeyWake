@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -25,10 +24,128 @@ import (
 	"github.com/mai/keywake/agent/ws"
 )
 
+// streamHub 管理 Pad 上行 H.264 硬件编码流与电脑全屏展示端（可多开）之间的零延迟转发。
+type streamHub struct {
+	mu           sync.RWMutex
+	padConn      *ws.Conn
+	viewers      map[*ws.Conn]bool
+	cachedConfig []byte // 最新 [0x10][w][h][SPS+PPS]
+	cachedKey    []byte // 最新 [0x11][flags][pts][IDR]
+}
+
+func newStreamHub() *streamHub {
+	return &streamHub{
+		viewers: make(map[*ws.Conn]bool),
+	}
+}
+
+func (h *streamHub) setPad(c *ws.Conn) {
+	h.mu.Lock()
+	old := h.padConn
+	h.padConn = c
+	h.mu.Unlock()
+	if old != nil && old != c {
+		_ = old.Close()
+	}
+}
+
+func (h *streamHub) clearPad(c *ws.Conn) {
+	h.mu.Lock()
+	if h.padConn != c {
+		h.mu.Unlock()
+		return
+	}
+	h.padConn = nil
+	h.cachedKey = nil
+	viewers := h.snapshotViewersLocked()
+	h.mu.Unlock()
+
+	notice := []byte(`{"type":"pad_disconnected"}`)
+	for _, v := range viewers {
+		_ = v.WriteFrame(ws.OpText, notice)
+	}
+}
+
+func (h *streamHub) addViewer(v *ws.Conn) {
+	h.mu.Lock()
+	h.viewers[v] = true
+	cfg := h.cachedConfig
+	key := h.cachedKey
+	pad := h.padConn
+	h.mu.Unlock()
+
+	// 新展示窗口连上时立即补发缓存配置帧与关键帧，0.05 秒秒出画面
+	if len(cfg) > 0 {
+		_ = v.WriteFrame(ws.OpBinary, cfg)
+	}
+	if len(key) > 0 {
+		_ = v.WriteFrame(ws.OpBinary, key)
+	}
+	if pad != nil {
+		_ = pad.WriteFrame(ws.OpText, []byte(`{"type":"req_keyframe"}`))
+	}
+}
+
+func (h *streamHub) removeViewer(v *ws.Conn) {
+	h.mu.Lock()
+	delete(h.viewers, v)
+	h.mu.Unlock()
+}
+
+func (h *streamHub) requestPadKeyframe() {
+	h.mu.RLock()
+	pad := h.padConn
+	h.mu.RUnlock()
+	if pad != nil {
+		_ = pad.WriteFrame(ws.OpText, []byte(`{"type":"req_keyframe"}`))
+	}
+}
+
+func (h *streamHub) broadcastBinary(pkt []byte) {
+	if len(pkt) < 2 {
+		return
+	}
+	h.mu.Lock()
+	if pkt[0] == 0x10 {
+		h.cachedConfig = append([]byte(nil), pkt...)
+		h.cachedKey = nil
+	} else if pkt[0] == 0x11 && (pkt[1]&1) != 0 {
+		h.cachedKey = append([]byte(nil), pkt...)
+	}
+	viewers := h.snapshotViewersLocked()
+	h.mu.Unlock()
+
+	for _, v := range viewers {
+		if err := v.WriteFrame(ws.OpBinary, pkt); err != nil {
+			h.removeViewer(v)
+			_ = v.Close()
+		}
+	}
+}
+
+func (h *streamHub) notifyFileReceived(name string) {
+	h.mu.RLock()
+	viewers := h.snapshotViewersLocked()
+	h.mu.RUnlock()
+	raw, _ := json.Marshal(map[string]string{"type": "file_received", "name": name})
+	for _, v := range viewers {
+		_ = v.WriteFrame(ws.OpText, raw)
+	}
+}
+
+func (h *streamHub) snapshotViewersLocked() []*ws.Conn {
+	list := make([]*ws.Conn, 0, len(h.viewers))
+	for v := range h.viewers {
+		list = append(list, v)
+	}
+	return list
+}
+
 func main() {
-	keyPathFlag := flag.String("key", "", "预绑定 Pad 身份钥匙文件路径 (.keywake/key.json)")
-	usbRootFlag := flag.String("usb", "", "KeyWake U 盘根目录（用于文件管理器快捷入口）")
-	portFlag := flag.Int("port", 0, "监听服务端口（默认读取 key.json 或 19731）")
+	keyPathFlag := flag.String("key", "", "预绑定 Pad 身份钥匙路径")
+	usbRootFlag := flag.String("usb", "", "U 盘根目录")
+	portFlag := flag.Int("port", 0, "监听端口")
+	noBrowser := flag.Bool("no-browser", false, "启动时不自动打开电脑大屏展示页")
 	flag.Parse()
 
 	exePath, _ := os.Executable()
@@ -36,21 +153,16 @@ func main() {
 
 	keyPath := strings.TrimSpace(*keyPathFlag)
 	if keyPath == "" {
-		// 默认查找与可执行文件同目录的 key.json
 		keyPath = filepath.Join(exeDir, "key.json")
 	}
 	usbRoot := strings.TrimSpace(*usbRootFlag)
 	if usbRoot == "" {
-		if filepath.Base(exeDir) == ".keywake" {
-			usbRoot = filepath.Dir(exeDir)
-		} else {
-			usbRoot = exeDir
-		}
+		usbRoot = exeDir
 	}
 
 	cfg, created, err := identity.LoadOrCreate(keyPath)
 	if err != nil {
-		log.Fatalf("[KeyWake] 无法读取或生成钥匙 %s: %v", keyPath, err)
+		log.Fatalf("[KeyWake] 钥匙读取失败: %v", err)
 	}
 	if *portFlag > 0 {
 		cfg.Port = *portFlag
@@ -59,10 +171,10 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// 1. 启动局域网签名信标广播（Pad 自动认主零扫码秒连）
+	// 1. 启动局域网签名信标广播，自动呼叫预先绑定的 OPPO Pad Mini
 	go discovery.StartBroadcaster(ctx, cfg)
 
-	// 2. 启动 HTTP + WebSocket 控制与极速传输服务
+	hub := newStreamHub()
 	fsHandler := &transfer.Handler{USBRoot: usbRoot}
 	mux := http.NewServeMux()
 
@@ -80,13 +192,14 @@ func main() {
 				tok = r.URL.Query().Get("token")
 			}
 			if !cfg.VerifyToken(tok) {
-				http.Error(w, "unauthorized: invalid keywake token", http.StatusUnauthorized)
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
 			next(w, r)
 		}
 	}
 
+	// 大屏全屏展示页（内置 WebCodecs H.264 GPU 硬解）
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)
@@ -98,30 +211,77 @@ func main() {
 
 	mux.HandleFunc("/api/info", auth(func(w http.ResponseWriter, r *http.Request) {
 		host, _ := os.Hostname()
-		sw, sh := capture.ScreenSize()
-		scrOK, ctlOK := capture.PermissionStatus()
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"key_id":      cfg.KeyID,
-			"host":        host,
-			"os":          runtime.GOOS,
-			"arch":        runtime.GOARCH,
-			"screen_w":    sw,
-			"screen_h":    sh,
-			"screen_perm": scrOK,
-			"ctrl_perm":   ctlOK,
-			"ips":         discovery.LocalIPv4List(),
-			"port":        cfg.Port,
+			"key_id": cfg.KeyID,
+			"host":   host,
+			"os":     runtime.GOOS,
+			"arch":   runtime.GOARCH,
+			"ips":    discovery.LocalIPv4List(),
+			"port":   cfg.Port,
+			"mode":   "pad_to_pc_h264",
 		})
 	}))
 
+	// Pad 推流入口：接收 OPPO Pad Mini 硬件编码的 H.264 60fps 二进制流
+	mux.HandleFunc("/ws/ingest", auth(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := ws.Upgrade(w, r)
+		if err != nil {
+			log.Printf("[KeyWake] Pad 推流握手失败: %v", err)
+			return
+		}
+		defer conn.Close()
+		hub.setPad(conn)
+		defer hub.clearPad(conn)
+		log.Printf("[KeyWake] ● OPPO Pad Mini 已自动认主并开始 60FPS H.264 投屏: %s", r.RemoteAddr)
+
+		for {
+			op, payload, err := conn.ReadMessage()
+			if err != nil {
+				log.Printf("[KeyWake] Pad 停止投屏: %s", r.RemoteAddr)
+				return
+			}
+			if op == ws.OpBinary && len(payload) > 0 {
+				hub.broadcastBinary(payload)
+			}
+		}
+	}))
+
+	// 电脑大屏观战页入口：零延迟转发 Pad 推上来的 H.264 硬件流
+	mux.HandleFunc("/ws/view", auth(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := ws.Upgrade(w, r)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		hub.addViewer(conn)
+		defer hub.removeViewer(conn)
+
+		for {
+			op, payload, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			if op == ws.OpText && strings.Contains(string(payload), "req_keyframe") {
+				hub.requestPadKeyframe()
+			}
+		}
+	}))
+
+	// 双向高速文件传输与剪贴板接口（Pad 上传文件时大屏同步弹窗通知）
 	mux.HandleFunc("/api/fs/roots", auth(fsHandler.HandleRoots))
 	mux.HandleFunc("/api/fs/list", auth(fsHandler.HandleList))
 	mux.HandleFunc("/api/fs/download", auth(fsHandler.HandleDownload))
-	mux.HandleFunc("/api/fs/upload", auth(fsHandler.HandleUpload))
 	mux.HandleFunc("/api/fs/open", auth(fsHandler.HandleOpenFile))
 	mux.HandleFunc("/api/clipboard", auth(fsHandler.HandleClipboard))
-	mux.HandleFunc("/ws/control", auth(handleControlWS))
+	mux.HandleFunc("/api/fs/upload", auth(func(w http.ResponseWriter, r *http.Request) {
+		fsHandler.HandleUpload(w, r)
+		fname := r.URL.Query().Get("filename")
+		if fname == "" {
+			fname = "新文件"
+		}
+		hub.notifyFileReceived(fname)
+	}))
 
 	addr := fmt.Sprintf("0.0.0.0:%d", cfg.Port)
 	srv := &http.Server{
@@ -130,7 +290,16 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	printBanner(cfg, keyPath, created)
+	tok := cfg.SessionToken()
+	localURL := fmt.Sprintf("http://127.0.0.1:%d/?token=%s", cfg.Port, tok)
+	printBanner(cfg, keyPath, created, localURL)
+
+	if !*noBrowser {
+		go func() {
+			time.Sleep(350 * time.Millisecond)
+			capture.OpenBrowser(localURL)
+		}()
+	}
 
 	go func() {
 		<-ctx.Done()
@@ -142,129 +311,19 @@ func main() {
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("[KeyWake] 服务启动失败: %v", err)
 	}
-	fmt.Println("\n[KeyWake] 已安全退出，未在目标电脑留下后台残留。")
+	fmt.Println("\n[KeyWake] 已安全退出，讲台电脑零残留。")
 }
 
-// handleControlWS 处理单连接实时画面双模推流 + 低延迟触控/键盘事件回传。
-func handleControlWS(w http.ResponseWriter, r *http.Request) {
-	conn, err := ws.Upgrade(w, r)
-	if err != nil {
-		log.Printf("[KeyWake] WS 握手失败: %v", err)
-		return
-	}
-	defer conn.Close()
-	log.Printf("[KeyWake] Pad 已通过密钥鉴权并接管控制: %s", r.RemoteAddr)
-
-	done := make(chan struct{})
-	var once sync.Once
-	closeDone := func() { once.Do(func() { close(done) }) }
-
-	// 1. 下行推流协程：双模动态帧引擎（滑动流畅 + 停稳 240ms 自动补发超清锐利关键帧）
-	go func() {
-		defer closeDone()
-		var lastHash uint64
-		var lastChangeAt time.Time
-		hiResSent := false
-		ticker := time.NewTicker(36 * time.Millisecond) // 最高 ~27fps 节拍
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-done:
-				return
-			case <-ticker.C:
-				fr, err := capture.CaptureScreen(1440)
-				if err != nil {
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-
-				now := time.Now()
-				if fr.Hash != lastHash || lastHash == 0 {
-					// 画面正在变化（翻页/滑动）：优先推送流畅低延迟帧
-					lastHash = fr.Hash
-					lastChangeAt = now
-					hiResSent = false
-					jpg, err := capture.EncodeJPEG(fr.Img, 64)
-					if err != nil {
-						continue
-					}
-					if err := sendFramePacket(conn, fr.ScreenW, fr.ScreenH, false, jpg); err != nil {
-						return
-					}
-				} else if !hiResSent && now.Sub(lastChangeAt) >= 240*time.Millisecond {
-					// 画面已停稳：自动补发一帧超清锐利关键帧（PPT 小字/公式/代码极致清晰）
-					hiResSent = true
-					hiFr, err := capture.CaptureScreen(2160)
-					if err != nil {
-						continue
-					}
-					jpg, err := capture.EncodeJPEG(hiFr.Img, 88)
-					if err != nil {
-						continue
-					}
-					if err := sendFramePacket(conn, hiFr.ScreenW, hiFr.ScreenH, true, jpg); err != nil {
-						return
-					}
-				}
-			}
-		}
-	}()
-
-	// 2. 上行指令读取循环：实时注入鼠标/触控/滚轮/PPT 快捷键与文字输入
-	for {
-		op, payload, err := conn.ReadMessage()
-		if err != nil {
-			closeDone()
-			log.Printf("[KeyWake] Pad 已断开连接: %s", r.RemoteAddr)
-			return
-		}
-		if op != ws.OpText || len(payload) == 0 {
-			continue
-		}
-		var ev capture.InputEvent
-		if err := json.Unmarshal(payload, &ev); err != nil {
-			continue
-		}
-		if ev.Type == "ping" {
-			_ = conn.WriteFrame(ws.OpText, []byte(`{"type":"pong"}`))
-			continue
-		}
-		_ = capture.InjectInput(ev)
-	}
-}
-
-func sendFramePacket(conn *ws.Conn, screenW, screenH int, hiRes bool, jpg []byte) error {
-	pkt := make([]byte, 6+len(jpg))
-	pkt[0] = 0x01
-	binary.BigEndian.PutUint16(pkt[1:3], uint16(screenW))
-	binary.BigEndian.PutUint16(pkt[3:5], uint16(screenH))
-	if hiRes {
-		pkt[5] = 1
-	} else {
-		pkt[5] = 0
-	}
-	copy(pkt[6:], jpg)
-	return conn.WriteFrame(ws.OpBinary, pkt)
-}
-
-func printBanner(cfg *identity.KeyConfig, keyPath string, created bool) {
+func printBanner(cfg *identity.KeyConfig, keyPath string, created bool, localURL string) {
 	ips := discovery.LocalIPv4List()
-	scrOK, ctlOK := capture.PermissionStatus()
 	fmt.Println("============================================================")
-	fmt.Println("  ● KEYWAKE v0.1 — 便携 U 盘零残留屏幕接管与极速传输引擎")
+	fmt.Println("  ● KEYWAKE v0.2 — Pad 60FPS H.264 硬编实时接管电脑大屏")
 	fmt.Println("============================================================")
-	fmt.Printf("  钥匙 ID  : %s  (目标设备: %s)\n", cfg.KeyID, cfg.PadName)
+	fmt.Printf("  钥匙 ID  : %s  (等待 %s 自动认主...)\n", cfg.KeyID, cfg.PadName)
 	fmt.Printf("  钥匙文件 : %s%s\n", keyPath, map[bool]string{true: " [已新铸造]", false: ""}[created])
-	fmt.Printf("  系统平台 : %s/%s | 屏幕权限:%v 操控权限:%v\n", runtime.GOOS, runtime.GOARCH, scrOK, ctlOK)
-	fmt.Println("  认主广播 : UDP 19730 正在自动呼叫已绑定的 Pad...")
-	tok := cfg.SessionToken()
-	if len(ips) > 0 {
-		fmt.Printf("  备用网页 : http://%s:%d/?token=%s\n", ips[0], cfg.Port, tok)
-	} else {
-		fmt.Printf("  本地端口 : http://127.0.0.1:%d/?token=%s\n", cfg.Port, tok)
-	}
+	fmt.Printf("  本机地址 : %v:%d\n", ips, cfg.Port)
+	fmt.Printf("  大屏窗口 : %s\n", localURL)
 	fmt.Println("------------------------------------------------------------")
-	fmt.Println("  按 Ctrl+C 或直接关闭本窗口即可彻底退出（不留后台残留）")
+	fmt.Println("  零驱动 · 零系统弹窗 · 关闭本窗口即退出零残留")
 	fmt.Println("============================================================")
 }
