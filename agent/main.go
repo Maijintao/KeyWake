@@ -289,6 +289,150 @@ func main() {
 	hub := newStreamHub()
 	fsHandler := &transfer.Handler{USBRoot: usbRoot}
 	mux := http.NewServeMux()
+	hostName, _ := os.Hostname()
+	if hostName == "" {
+		hostName = "KeyWake-PC"
+	}
+
+	// 统一 Pad 会话处理引擎（同时服务于正向 /ws/ingest 与 Windows 主动出站反连平板通道！）
+	handlePadSession := func(conn *ws.Conn, remoteDesc string) {
+		defer conn.Close()
+		hub.setPad(conn)
+		defer hub.clearPad(conn)
+
+		welcome, _ := json.Marshal(map[string]any{
+			"type":       "welcome",
+			"session_id": sessionID,
+			"host":       hostName,
+			"viewers":    hub.viewerCount(),
+		})
+		_ = conn.WriteFrame(ws.OpText, welcome)
+		log.Printf("[KeyWake] ● Pad 握手成功并接入本次演讲 [%s]: %s", sessionID, remoteDesc)
+
+		padDone := make(chan struct{})
+		defer close(padDone)
+		go func() {
+			tk := time.NewTicker(2 * time.Second)
+			defer tk.Stop()
+			for {
+				select {
+				case <-padDone:
+					return
+				case <-tk.C:
+					hb, _ := json.Marshal(map[string]any{
+						"type":       "pong",
+						"session_id": sessionID,
+						"viewers":    hub.viewerCount(),
+						"rx_fps":     hub.lastFps.Load(),
+					})
+					if err := conn.WriteFrame(ws.OpText, hb); err != nil {
+						return
+					}
+				}
+			}
+		}()
+
+		var rxSeq int64
+		for {
+			op, payload, err := conn.ReadMessage()
+			if err != nil {
+				log.Printf("[KeyWake] Pad 停止投屏: %s", remoteDesc)
+				return
+			}
+			if op == ws.OpBinary && len(payload) > 0 {
+				hub.broadcastBinary(payload)
+				if payload[0] == 0x11 {
+					rxSeq++
+					ack := fmt.Sprintf(`{"type":"ack","seq":%d}`, rxSeq)
+					_ = conn.WriteFrame(ws.OpText, []byte(ack))
+				}
+			} else if op == ws.OpText && len(payload) > 0 {
+				var msg map[string]any
+				if json.Unmarshal(payload, &msg) == nil {
+					typ, _ := msg["type"].(string)
+					if typ == "hello" {
+						w2, _ := json.Marshal(map[string]any{
+							"type":       "welcome",
+							"session_id": sessionID,
+							"host":       hostName,
+							"viewers":    hub.viewerCount(),
+						})
+						_ = conn.WriteFrame(ws.OpText, w2)
+					} else if typ == "ping" {
+						pong, _ := json.Marshal(map[string]any{
+							"type":       "pong",
+							"ts":         msg["ts"],
+							"session_id": sessionID,
+							"viewers":    hub.viewerCount(),
+							"rx_fps":     hub.lastFps.Load(),
+						})
+						_ = conn.WriteFrame(ws.OpText, pong)
+					} else if typ == "remote_cmd" {
+						cmdStr, _ := msg["cmd"].(string)
+						if cmdStr == "fullscreen" {
+							go capture.ToggleFullscreen()
+						}
+						hub.broadcastViewerText(payload)
+					}
+				}
+			}
+		}
+	}
+
+	// 4. 启动反向出站内网直连监听（穿透 Windows 公用网络入站防火墙，0 设置跑满 10ms 局域网 2K/3K 60FPS！）
+	tok := cfg.SessionToken()
+	go discovery.StartReverseListener(ctx, cfg, sessionID, func(req discovery.ReverseDialRequest) {
+		if req.Purpose == "probe" {
+			log.Printf("[KeyWake] 收到 Pad 反向内网预检请求 -> 正在主动出站探测 %v:%d", req.PadIPs, req.PadPort)
+			httpClient := &http.Client{
+				Timeout:   2500 * time.Millisecond,
+				Transport: &http.Transport{Proxy: nil},
+			}
+			for _, ip := range req.PadIPs {
+				go func(targetIP string) {
+					u := fmt.Sprintf("http://%s:%d/probe?token=%s&session_id=%s&host=%s",
+						targetIP, req.PadPort, tok, sessionID, hostName)
+					r, err := httpClient.Get(u)
+					if err == nil {
+						_ = r.Body.Close()
+					}
+				}(ip)
+			}
+			return
+		}
+		log.Printf("[KeyWake] 收到 Pad 反向内网投屏请求 -> 正在主动出站反连 %v:%d（穿透 Windows 防火墙）", req.PadIPs, req.PadPort)
+		dialCtx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+		defer cancel()
+		winCh := make(chan struct {
+			conn *ws.Conn
+			addr string
+		}, len(req.PadIPs))
+		for _, ip := range req.PadIPs {
+			go func(targetIP string) {
+				addr := fmt.Sprintf("%s:%d", targetIP, req.PadPort)
+				path := "/ws/reverse?token=" + tok + "&session_id=" + sessionID
+				c, err := ws.Dial(dialCtx, addr, path)
+				if err != nil {
+					return
+				}
+				select {
+				case winCh <- struct {
+					conn *ws.Conn
+					addr string
+				}{conn: c, addr: addr}:
+				default:
+					_ = c.Close()
+				}
+			}(ip)
+		}
+		select {
+		case win := <-winCh:
+			cancel()
+			handlePadSession(win.conn, "reverse-lan://"+win.addr)
+		case <-dialCtx.Done():
+			log.Printf("[KeyWake] 反向出站直连 %v:%d 超时，Pad 将自动降级跨网反代", req.PadIPs, req.PadPort)
+		}
+	})
 
 	auth := func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
@@ -337,101 +481,14 @@ func main() {
 		})
 	}))
 
-	// Pad 推流入口：严格 HELLO/WELCOME 握手 + 实时 PING/PONG 帧率回执 + 60FPS H.264 转发
+	// Pad 推流入口：复用统一会话引擎（严格 HELLO/WELCOME 握手 + 主动保活 + 遥控 + 60FPS H.264 转发）
 	mux.HandleFunc("/ws/ingest", auth(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := ws.Upgrade(w, r)
 		if err != nil {
 			log.Printf("[KeyWake] Pad 推流握手失败: %v", err)
 			return
 		}
-		defer conn.Close()
-		hub.setPad(conn)
-		defer hub.clearPad(conn)
-
-		hostName, _ := os.Hostname()
-		if hostName == "" {
-			hostName = "KeyWake-PC"
-		}
-		// 立即发送 WELCOME 握手确认帧，携带本次 session_id 与当前大屏窗口数
-		welcome, _ := json.Marshal(map[string]any{
-			"type":       "welcome",
-			"session_id": sessionID,
-			"host":       hostName,
-			"viewers":    hub.viewerCount(),
-		})
-		_ = conn.WriteFrame(ws.OpText, welcome)
-		log.Printf("[KeyWake] ● Pad 握手成功并接入本次演讲 [%s]: %s", sessionID, r.RemoteAddr)
-
-		// 下行主动保活回执：每 2 秒主动向 Pad 推送电脑实收 FPS 与大屏状态（下行零拥堵，彻底避免公网上行繁忙时误报电脑无响应）
-		padDone := make(chan struct{})
-		defer close(padDone)
-		go func() {
-			tk := time.NewTicker(2 * time.Second)
-			defer tk.Stop()
-			for {
-				select {
-				case <-padDone:
-					return
-				case <-tk.C:
-					hb, _ := json.Marshal(map[string]any{
-						"type":       "pong",
-						"session_id": sessionID,
-						"viewers":    hub.viewerCount(),
-						"rx_fps":     hub.lastFps.Load(),
-					})
-					if err := conn.WriteFrame(ws.OpText, hb); err != nil {
-						return
-					}
-				}
-			}
-		}()
-
-		var rxSeq int64
-		for {
-			op, payload, err := conn.ReadMessage()
-			if err != nil {
-				log.Printf("[KeyWake] Pad 停止投屏: %s", r.RemoteAddr)
-				return
-			}
-			if op == ws.OpBinary && len(payload) > 0 {
-				hub.broadcastBinary(payload)
-				if payload[0] == 0x11 {
-					rxSeq++
-					// 每收 1 帧通过空载下行回传轻量 seq 确认，供 Pad 公网模式做滑动窗口背压流控，数学上杜绝 26 秒积压
-					ack := fmt.Sprintf(`{"type":"ack","seq":%d}`, rxSeq)
-					_ = conn.WriteFrame(ws.OpText, []byte(ack))
-				}
-			} else if op == ws.OpText && len(payload) > 0 {
-				var msg map[string]any
-				if json.Unmarshal(payload, &msg) == nil {
-					typ, _ := msg["type"].(string)
-					if typ == "hello" {
-						w2, _ := json.Marshal(map[string]any{
-							"type":       "welcome",
-							"session_id": sessionID,
-							"host":       hostName,
-							"viewers":    hub.viewerCount(),
-						})
-						_ = conn.WriteFrame(ws.OpText, w2)
-					} else if typ == "ping" {
-						pong, _ := json.Marshal(map[string]any{
-							"type":       "pong",
-							"ts":         msg["ts"],
-							"session_id": sessionID,
-							"viewers":    hub.viewerCount(),
-							"rx_fps":     hub.lastFps.Load(),
-						})
-						_ = conn.WriteFrame(ws.OpText, pong)
-					} else if typ == "remote_cmd" {
-						cmdStr, _ := msg["cmd"].(string)
-						if cmdStr == "fullscreen" {
-							go capture.ToggleFullscreen()
-						}
-						hub.broadcastViewerText(payload)
-					}
-				}
-			}
-		}
+		handlePadSession(conn, r.RemoteAddr)
 	}))
 
 	// 电脑大屏观战页入口：零延迟转发 Pad 推上来的 H.264 硬件流 + 回传遥控状态给 Pad + 自动进全屏
@@ -487,7 +544,6 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	tok := cfg.SessionToken()
 	localURL := fmt.Sprintf("http://127.0.0.1:%d/?token=%s", cfg.Port, tok)
 	printBanner(cfg, keyPath, created, localURL)
 
@@ -514,7 +570,7 @@ func main() {
 func printBanner(cfg *identity.KeyConfig, keyPath string, created bool, localURL string) {
 	ips := discovery.LocalIPv4List()
 	fmt.Println("============================================================")
-	fmt.Println("  ● KEYWAKE v0.9 — 2K 无黑边自动全屏 · 插盘自动唤醒")
+	fmt.Println("  ● KEYWAKE v1.0 — 穿透 Win 公用防火墙 · 2K 无黑边自动全屏")
 	fmt.Println("============================================================")
 	fmt.Printf("  钥匙 ID  : %s  (等待 %s 自动认主...)\n", cfg.KeyID, cfg.PadName)
 	fmt.Printf("  钥匙文件 : %s%s\n", keyPath, map[bool]string{true: " [已新铸造]", false: ""}[created])

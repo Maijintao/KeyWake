@@ -1,9 +1,12 @@
 package discovery
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -223,6 +226,95 @@ func StartCloudSignaler(ctx context.Context, cfg *identity.KeyConfig, sessionID 
 			pushOnce()
 		case <-ticker.C:
 			pushOnce()
+		}
+	}
+}
+
+// ReverseDialRequest 是平板经由端到端加密信令发给电脑的“主动出站反连”指令（100% 穿透 Windows 公用网络入站防火墙）。
+type ReverseDialRequest struct {
+	Type          string   `json:"type"`
+	KeyID         string   `json:"key_id"`
+	TargetSession string   `json:"target_session"`
+	Purpose       string   `json:"purpose"` // "probe" 或 "cast"
+	PadIPs        []string `json:"pad_ips"`
+	PadPort       int      `json:"pad_port"`
+	Nonce         string   `json:"nonce"`
+	TS            int64    `json:"ts"`
+	Sig           string   `json:"sig"`
+}
+
+// StartReverseListener 订阅同一隐形加密信令频道，收到合法平板发来的反连指令后立即回调 onReq 让电脑主动出站直连平板。
+func StartReverseListener(ctx context.Context, cfg *identity.KeyConfig, sessionID string, onReq func(ReverseDialRequest)) {
+	topic := cfg.CloudTopic()
+	endpoint := "https://ntfy.sh/" + topic + "/json?since=10s"
+	seen := map[string]bool{}
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return
+		}
+		req.Header.Set("Accept", "application/x-ndjson")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(2 * time.Second):
+				continue
+			}
+		}
+
+		sc := bufio.NewScanner(resp.Body)
+		sc.Buffer(make([]byte, 64*1024), 256*1024)
+		for sc.Scan() {
+			var ev struct {
+				Event   string `json:"event"`
+				Message string `json:"message"`
+			}
+			if json.Unmarshal(sc.Bytes(), &ev) != nil || ev.Event != "message" || ev.Message == "" {
+				continue
+			}
+			plain, err := cfg.DecryptSignal(ev.Message)
+			if err != nil {
+				continue
+			}
+			var r ReverseDialRequest
+			if json.Unmarshal(plain, &r) != nil || r.Type != "reverse_dial" {
+				continue
+			}
+			if r.KeyID != cfg.KeyID || r.PadPort <= 0 || len(r.PadIPs) == 0 {
+				continue
+			}
+			if r.TargetSession != "" && r.TargetSession != sessionID {
+				continue
+			}
+			nowSec := time.Now().Unix()
+			if nowSec-r.TS > 180 || r.TS-nowSec > 180 {
+				continue
+			}
+			expectedSig := identity.SignHMAC(cfg.Secret, fmt.Sprintf("rev|%s|%s|%d|%d", r.KeyID, r.TargetSession, r.PadPort, r.TS))
+			if !hmac.Equal([]byte(expectedSig), []byte(strings.TrimSpace(r.Sig))) {
+				continue
+			}
+			dedupKey := fmt.Sprintf("%s|%s|%d|%d", r.Purpose, r.Nonce, r.PadPort, r.TS)
+			if seen[dedupKey] {
+				continue
+			}
+			seen[dedupKey] = true
+			if onReq != nil {
+				go onReq(r)
+			}
+		}
+		_ = resp.Body.Close()
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(2 * time.Second):
 		}
 	}
 }

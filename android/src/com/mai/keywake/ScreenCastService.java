@@ -29,7 +29,10 @@ import android.view.WindowManager;
 import android.widget.Toast;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.URL;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -38,6 +41,7 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
@@ -63,9 +67,16 @@ public class ScreenCastService extends Service {
     private static final String CHANNEL_ID = "keywake_cast_channel";
     private static final int NOTIF_ID = 19731;
 
+    public static final int ROUTE_AUTO = 0;
+    public static final int ROUTE_LAN = 1;
+    public static final int ROUTE_REVERSE_LAN = 2;
+    public static final int ROUTE_TUNNEL = 3;
+
     public static final class RouteProbeResult {
         public boolean ok;
+        public int routeMode = ROUTE_AUTO;
         public boolean viaTunnel;
+        public boolean viaReverseLan;
         public String bestIp = "";
         public int port = KeyIdentity.DEFAULT_SERVICE_PORT;
         public String tunnelUrl = "";
@@ -79,6 +90,7 @@ public class ScreenCastService extends Service {
     private static volatile int sQualityTier = QUALITY_2K; // 默认 2K 丝滑画质 (1920x1280 / 12Mbps / 60FPS)
     private static volatile boolean sHandshakeOk = false;
     private static volatile boolean sViaTunnel = false;
+    private static volatile boolean sViaReverseLan = false;
     private static volatile boolean sRemoteSharp = false;
     private static volatile int sRemoteScale = 1; // 默认 1=零黑边自延展铺满 (cover)
     private static volatile String sBannerMsg = "";
@@ -124,17 +136,20 @@ public class ScreenCastService extends Service {
     private volatile byte[] lastConfigPacket = null;
 
     /**
-     * 前置真实连通性预检：
-     * 1. 并发同时向所有候选内网 IP 探测 /api/info（1800ms 超时），只要任意内网网卡直连得通就立即锁定内网；
-     * 2. 全部内网确实不通时，才验证跨网公网反代域名是否 200 OK（彻底拦截 405/超时）。
+     * 三阶前置真实连通性预检（100% 免改 Windows 公用网络防火墙！）：
+     * 1. 阶 1：绕 VPN 并发探测电脑所有内网 IP（1500ms）；
+     * 2. 阶 2：若电脑入站被 Windows 公用防火墙拦截，立刻发起「反向出站内网预检」让电脑主动出站连平板（3500ms）；
+     * 3. 阶 3：前两阶均不通（真跨外网/5G），才降级探测公网反代域名。
      */
-    public static RouteProbeResult probeBestRoute(Context ctx, String ipsCsv, int port, String tunnelUrl) {
+    public static RouteProbeResult probeBestRoute(
+            Context ctx, String ipsCsv, int port, String tunnelUrl, String targetSessionId) {
         RouteProbeResult res = new RouteProbeResult();
         res.port = port;
         res.tunnelUrl = tunnelUrl == null ? "" : tunnelUrl.trim();
         KeyIdentity id = KeyIdentity.load(ctx);
         String token = id.sessionToken();
 
+        // 阶 1：正向并发内网直连（1500ms）
         List<String> lanIps = parseIps(ipsCsv);
         if (!lanIps.isEmpty()) {
             AtomicReference<RouteProbeResult> winner = new AtomicReference<>(null);
@@ -144,9 +159,12 @@ public class ScreenCastService extends Service {
             for (String ip : lanIps) {
                 new Thread(() -> {
                     try {
-                        RouteProbeResult r = probeOneHttp(ctx, "http://" + ip + ":" + port, ip, port, "", false, token, 1800);
-                        if (r.ok && winner.compareAndSet(null, r)) {
-                            doneAny.countDown();
+                        RouteProbeResult r = probeOneHttp(ctx, "http://" + ip + ":" + port, ip, port, "", false, token, 1500);
+                        if (r.ok) {
+                            r.routeMode = ROUTE_LAN;
+                            if (winner.compareAndSet(null, r)) {
+                                doneAny.countDown();
+                            }
                         }
                     } finally {
                         doneAll.countDown();
@@ -154,8 +172,7 @@ public class ScreenCastService extends Service {
                 }, "KeyWake-LanProbe-" + ip).start();
             }
             try {
-                // 等任一内网秒通，或最多等 1900ms 全部内网测完
-                if (!doneAny.await(1900L, TimeUnit.MILLISECONDS)) {
+                if (!doneAny.await(1600L, TimeUnit.MILLISECONDS)) {
                     doneAll.await(150L, TimeUnit.MILLISECONDS);
                 }
             } catch (InterruptedException ignored) {
@@ -166,16 +183,142 @@ public class ScreenCastService extends Service {
             }
         }
 
+        // 阶 2：反向出站内网直连（Windows 主动出站连平板，100% 穿透 Windows 公用网络防火墙！）
+        RouteProbeResult rev = probeReverseLan(ctx, targetSessionId, port, res.tunnelUrl, token);
+        if (rev.ok) {
+            return rev;
+        }
+
+        // 阶 3：真物理跨网段兜底公网反代
         if (!res.tunnelUrl.isEmpty()) {
             RouteProbeResult tun = probeOneHttp(ctx, res.tunnelUrl, "", 443, res.tunnelUrl, true, token, 5500);
             if (tun.ok) {
+                tun.routeMode = ROUTE_TUNNEL;
                 return tun;
             }
             res.error = tun.error;
         } else {
-            res.error = "所有内网 IP 无法直连，且跨网反代尚未就绪（请稍候 3 秒再试）";
+            res.error = "内网与反向直连均未通，且跨网反代尚未就绪（请稍候 3 秒再试）";
         }
         return res;
+    }
+
+    private static RouteProbeResult probeReverseLan(
+            Context ctx, String targetSessionId, int pcPort, String tunnelUrl, String token) {
+        RouteProbeResult r = new RouteProbeResult();
+        r.port = pcPort;
+        r.tunnelUrl = tunnelUrl == null ? "" : tunnelUrl;
+        List<String> padIps = NetworkHelper.getLocalWifiIpv4List(ctx);
+        if (padIps.isEmpty()) return r;
+
+        ServerSocket srv = null;
+        try {
+            srv = new ServerSocket(0);
+            int padPort = srv.getLocalPort();
+            srv.setSoTimeout(3600);
+            long t0 = System.currentTimeMillis();
+            if (!pushReverseDialSignal(ctx, targetSessionId, "probe", padIps, padPort)) {
+                return r;
+            }
+            long deadline = System.currentTimeMillis() + 3600L;
+            while (System.currentTimeMillis() < deadline) {
+                int rem = (int) Math.max(200L, deadline - System.currentTimeMillis());
+                srv.setSoTimeout(rem);
+                Socket s = srv.accept();
+                try {
+                    s.setSoTimeout(1500);
+                    BufferedReader br = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.US_ASCII));
+                    String reqLine = br.readLine();
+                    OutputStream os = s.getOutputStream();
+                    if (reqLine != null && reqLine.contains("token=" + token)) {
+                        os.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".getBytes(StandardCharsets.US_ASCII));
+                        os.flush();
+                        r.ok = true;
+                        r.routeMode = ROUTE_REVERSE_LAN;
+                        r.viaReverseLan = true;
+                        r.viaTunnel = false;
+                        r.bestIp = s.getInetAddress() != null ? s.getInetAddress().getHostAddress() : "";
+                        r.rttMs = Math.max(1L, System.currentTimeMillis() - t0);
+                        r.sessionId = extractQueryParam(reqLine, "session_id");
+                        r.host = extractQueryParam(reqLine, "host");
+                        Log.i("KeyWake", "Reverse LAN probe OK from PC " + r.bestIp + " in " + r.rttMs + "ms");
+                        s.close();
+                        return r;
+                    }
+                    os.write("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                    os.flush();
+                } catch (Exception ignored) {
+                } finally {
+                    try { s.close(); } catch (Exception ignored) {}
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            try { if (srv != null) srv.close(); } catch (Exception ignored) {}
+        }
+        return r;
+    }
+
+    private static boolean pushReverseDialSignal(
+            Context ctx, String targetSessionId, String purpose, List<String> padIps, int padPort) {
+        HttpURLConnection conn = null;
+        try {
+            KeyIdentity id = KeyIdentity.load(ctx);
+            if (!id.isValid()) return false;
+            long ts = System.currentTimeMillis() / 1000L;
+            String sid = targetSessionId == null ? "" : targetSessionId;
+            JSONObject obj = new JSONObject();
+            obj.put("type", "reverse_dial");
+            obj.put("key_id", id.keyId);
+            obj.put("target_session", sid);
+            obj.put("purpose", purpose);
+            JSONArray arr = new JSONArray();
+            for (String ip : padIps) arr.put(ip);
+            obj.put("pad_ips", arr);
+            obj.put("pad_port", padPort);
+            obj.put("nonce", Long.toHexString(System.nanoTime()));
+            obj.put("ts", ts);
+            obj.put("sig", id.signReverseDial(sid, padPort, ts));
+
+            String cipherB64 = id.encryptSignal(obj.toString());
+            if (cipherB64 == null || cipherB64.isEmpty()) return false;
+
+            URL url = new URL("https://ntfy.sh/" + id.cloudTopic());
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(3000);
+            conn.setReadTimeout(3000);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Title", "kw-rev");
+            byte[] body = cipherB64.getBytes(StandardCharsets.UTF_8);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(body);
+                os.flush();
+            }
+            return conn.getResponseCode() == 200;
+        } catch (Exception e) {
+            Log.w("KeyWake", "pushReverseDialSignal err: " + e.getMessage());
+            return false;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static String extractQueryParam(String reqLine, String key) {
+        try {
+            int q = reqLine.indexOf('?');
+            if (q < 0) return "";
+            int sp = reqLine.indexOf(' ', q);
+            String qs = sp > q ? reqLine.substring(q + 1, sp) : reqLine.substring(q + 1);
+            for (String pair : qs.split("&")) {
+                int eq = pair.indexOf('=');
+                if (eq > 0 && pair.substring(0, eq).equals(key)) {
+                    return Uri.decode(pair.substring(eq + 1));
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return "";
     }
 
     private static RouteProbeResult probeOneHttp(
@@ -245,7 +388,7 @@ public class ScreenCastService extends Service {
         long now = System.currentTimeMillis();
         boolean needReconnect = (c == null || !c.isConnected() || !sHandshakeOk) && (now - lastConnectAttemptAt > 6500L);
         if (newerSession || needReconnect) {
-            connectToHost(host.ipsCsv, host.port, host.tunnelUrl, host.host, host.sessionId, false);
+            connectToHost(host.ipsCsv, host.port, host.tunnelUrl, host.host, host.sessionId, ROUTE_AUTO);
         }
     };
 
@@ -328,9 +471,10 @@ public class ScreenCastService extends Service {
             String tun = intent.getStringExtra("tunnel_url");
             String host = intent.getStringExtra("host");
             String sid = intent.getStringExtra("session_id");
-            boolean forceTun = intent.getBooleanExtra("force_tunnel", false);
-            if (((ip != null && !ip.isEmpty()) || (tun != null && !tun.isEmpty())) && mediaProjection != null) {
-                connectToHost(ip, port, tun, host, sid == null ? "" : sid, forceTun);
+            int routeMode = intent.getIntExtra("route_mode", ROUTE_AUTO);
+            if (((ip != null && !ip.isEmpty()) || (tun != null && !tun.isEmpty()) || routeMode == ROUTE_REVERSE_LAN)
+                    && mediaProjection != null) {
+                connectToHost(ip, port, tun, host, sid == null ? "" : sid, routeMode);
             }
             return START_STICKY;
         }
@@ -342,7 +486,7 @@ public class ScreenCastService extends Service {
             String reqTun = intent.getStringExtra("tunnel_url");
             String reqHost = intent.getStringExtra("host");
             String reqSid = intent.getStringExtra("session_id");
-            boolean forceTun = intent.getBooleanExtra("force_tunnel", false);
+            int routeMode = intent.getIntExtra("route_mode", ROUTE_AUTO);
 
             startForegroundCompat("KeyWake 正在启动 60FPS 硬件投屏...");
 
@@ -368,16 +512,17 @@ public class ScreenCastService extends Service {
 
                 sRunning = true;
                 sHandshakeOk = false;
-                sViaTunnel = forceTun;
+                sViaTunnel = (routeMode == ROUTE_TUNNEL);
+                sViaReverseLan = (routeMode == ROUTE_REVERSE_LAN);
                 reconfigureEncoderInPlace();
                 BeaconListener.addListener(this, beaconCallback);
                 startHeartbeatLoop();
 
                 BeaconListener.DiscoveredHost latest = BeaconListener.getLatestHost();
-                if ((reqIp != null && !reqIp.isEmpty()) || (reqTun != null && !reqTun.isEmpty())) {
-                    connectToHost(reqIp, reqPort, reqTun, reqHost, reqSid == null ? "" : reqSid, forceTun);
+                if ((reqIp != null && !reqIp.isEmpty()) || (reqTun != null && !reqTun.isEmpty()) || routeMode == ROUTE_REVERSE_LAN) {
+                    connectToHost(reqIp, reqPort, reqTun, reqHost, reqSid == null ? "" : reqSid, routeMode);
                 } else if (latest != null) {
-                    connectToHost(latest.ipsCsv, latest.port, latest.tunnelUrl, latest.host, latest.sessionId, false);
+                    connectToHost(latest.ipsCsv, latest.port, latest.tunnelUrl, latest.host, latest.sessionId, ROUTE_AUTO);
                 } else {
                     updateState("硬件编码就绪 · 插入 KeyWake U 盘即自动连接...", "", reqPort, "", "");
                 }
@@ -417,7 +562,7 @@ public class ScreenCastService extends Service {
     }
 
     private void connectToHost(
-            String ipsCsv, int port, String tunnelUrl, String hostName, String sessionId, boolean forceTunnel) {
+            String ipsCsv, int port, String tunnelUrl, String hostName, String sessionId, int routeMode) {
         if (connecting) return;
         connecting = true;
         lastConnectAttemptAt = System.currentTimeMillis();
@@ -501,15 +646,16 @@ public class ScreenCastService extends Service {
 
                 WsClient client = null;
                 boolean usedTunnel = false;
+                boolean usedReverseLan = false;
 
-                // 阶段 1：绕开 VPN (tun0) 直走物理 Wi-Fi (wlan0)，并发竞速全部候选内网 IP（给足 1800ms 超时）
+                // 阶 1：绕开 VPN (tun0) 直走物理 Wi-Fi (wlan0)，并发竞速全部候选内网 IP
                 javax.net.SocketFactory lanSf = NetworkHelper.getLanSocketFactory(this);
-                if (!forceTunnel && !ipList.isEmpty()) {
+                if (routeMode != ROUTE_TUNNEL && routeMode != ROUTE_REVERSE_LAN && !ipList.isEmpty()) {
                     updateState("正在绕过 VPN 直连 " + targetHost + " (" + targetIpsCsv + ")...", "", targetPort, targetHost, "");
                     if (ipList.size() == 1) {
                         try {
                             WsClient lanClient = new WsClient(ipList.get(0), targetPort, path, false, lanSf, wsListener);
-                            lanClient.connect(1800);
+                            lanClient.connect(1500);
                             client = lanClient;
                             targetIp = ipList.get(0);
                         } catch (Exception ignored) {
@@ -523,7 +669,7 @@ public class ScreenCastService extends Service {
                             new Thread(() -> {
                                 WsClient c = new WsClient(candIp, targetPort, path, false, lanSf, wsListener);
                                 try {
-                                    c.connect(1800);
+                                    c.connect(1500);
                                     if (winClient.compareAndSet(null, c)) {
                                         winIp.set(candIp);
                                         winLatch.countDown();
@@ -537,7 +683,7 @@ public class ScreenCastService extends Service {
                             }, "KeyWake-WsRace-" + candIp).start();
                         }
                         try {
-                            if (!winLatch.await(1900L, TimeUnit.MILLISECONDS)) {
+                            if (!winLatch.await(1600L, TimeUnit.MILLISECONDS)) {
                                 allLatch.await(150L, TimeUnit.MILLISECONDS);
                             }
                         } catch (InterruptedException ignored) {
@@ -549,7 +695,29 @@ public class ScreenCastService extends Service {
                     }
                 }
 
-                // 阶段 2：全部内网确实被隔离后，才降级走跨网公网反代 (WSS 443)
+                // 阶 2：反向出站内网直连（Windows 主动出站连平板，100% 穿透 Windows 公用网络入站防火墙，跑满 2K/3K 60FPS！）
+                if (client == null && routeMode != ROUTE_TUNNEL) {
+                    List<String> padIps = NetworkHelper.getLocalWifiIpv4List(this);
+                    if (!padIps.isEmpty()) {
+                        updateState("正在穿透防火墙（反向内网直连 " + targetHost + "）...", "", targetPort, targetHost, "");
+                        ServerSocket revSrv = null;
+                        try {
+                            revSrv = new ServerSocket(0);
+                            int padPort = revSrv.getLocalPort();
+                            final String sidForRev = targetSessionId;
+                            new Thread(() -> pushReverseDialSignal(this, sidForRev, "cast", padIps, padPort),
+                                    "KeyWake-RevSignalPush").start();
+                            client = WsClient.acceptReverse(revSrv, id.sessionToken(), 4200, wsListener);
+                            usedReverseLan = true;
+                        } catch (Exception revErr) {
+                            Log.w("KeyWake", "Reverse LAN cast failed: " + revErr.getMessage());
+                        } finally {
+                            try { if (revSrv != null) revSrv.close(); } catch (Exception ignored) {}
+                        }
+                    }
+                }
+
+                // 阶 3：真物理跨网段/5G 隔离时，降级走跨网公网反代 (WSS 443)
                 if (client == null && !targetTunnel.isEmpty()) {
                     String tunHost = Uri.parse(targetTunnel).getHost();
                     if (tunHost != null && !tunHost.isEmpty()) {
@@ -569,6 +737,7 @@ public class ScreenCastService extends Service {
 
                 boolean prevViaTunnel = sViaTunnel;
                 sViaTunnel = usedTunnel;
+                sViaReverseLan = usedReverseLan;
                 if (prevViaTunnel != usedTunnel) {
                     reconfigureEncoderInPlace();
                 }
@@ -604,7 +773,7 @@ public class ScreenCastService extends Service {
                 }
                 requestSyncFrame();
                 refreshLiveStatusLine();
-                String routeName = usedTunnel ? "跨网反代" : ("内网直连 " + targetIp);
+                String routeName = usedTunnel ? "跨网反代" : (usedReverseLan ? "反向内网穿透" : ("内网直连 " + targetIp));
                 startForegroundCompat("● 投屏中 [" + routeName + "] → " + targetHost);
                 toastUi("● 投屏成功 [" + routeName + "] → " + targetHost);
             } catch (Exception e) {
@@ -660,7 +829,7 @@ public class ScreenCastService extends Service {
 
     private void refreshLiveStatusLine() {
         if (!sHandshakeOk) return;
-        String route = sViaTunnel ? "[跨网反代]" : ("[内网直连 " + targetIp + "]");
+        String route = sViaTunnel ? "[跨网反代]" : (sViaReverseLan ? "[反向内网穿透]" : ("[内网直连 " + targetIp + "]"));
         String viewerTip = lastViewers > 0 ? ("电脑实收 " + lastRxFps + " FPS") : "等待电脑窗口";
         String rttTip = lastRttMs > 0 ? (" · " + lastRttMs + "ms") : "";
         String line = "● " + route + " → " + targetHost + " (" + sEncW + "×" + sEncH + ") · " + viewerTip + rttTip;
@@ -908,7 +1077,7 @@ public class ScreenCastService extends Service {
         PendingIntent pi = PendingIntent.getActivity(this, 1, openIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification notif = new Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("KeyWake v0.9 · 2K 无黑边全屏投屏")
+                .setContentTitle("KeyWake v1.0 · 穿透防火墙 2K 全屏投屏")
                 .setContentText(text)
                 .setSmallIcon(android.R.drawable.ic_menu_share)
                 .setContentIntent(pi)

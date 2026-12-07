@@ -8,6 +8,7 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.SecureRandom;
 import javax.crypto.Cipher;
 import javax.crypto.Mac;
 import javax.crypto.spec.GCMParameterSpec;
@@ -106,6 +107,31 @@ public final class KeyIdentity {
             sb.append(String.format("%02x", hash[i]));
         }
         return sb.toString();
+    }
+
+    /** 派生反向出站反连指令的防篡改 HMAC-SHA256 签名 */
+    public String signReverseDial(String targetSession, int padPort, long ts) {
+        String s = targetSession == null ? "" : targetSession;
+        return hmacSha256(secret, "rev|" + keyId + "|" + s + "|" + padPort + "|" + ts);
+    }
+
+    /** 使用 AES-256-GCM 加密信令明文，输出与 Go 端字节级一致的 Base64 */
+    public String encryptSignal(String plain) {
+        try {
+            byte[] keyBytes = sha256(("enc|" + secret).getBytes(StandardCharsets.UTF_8));
+            byte[] nonce = new byte[12];
+            new SecureRandom().nextBytes(nonce);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            GCMParameterSpec spec = new GCMParameterSpec(128, nonce);
+            cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(keyBytes, "AES"), spec);
+            byte[] ct = cipher.doFinal(plain.getBytes(StandardCharsets.UTF_8));
+            byte[] out = new byte[nonce.length + ct.length];
+            System.arraycopy(nonce, 0, out, 0, nonce.length);
+            System.arraycopy(ct, 0, out, nonce.length, ct.length);
+            return Base64.encodeToString(out, Base64.NO_WRAP);
+        } catch (Exception e) {
+            return "";
+        }
     }
 
     /** 使用 AES-256-GCM 解密跨网段公共信令密文 */

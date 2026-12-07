@@ -58,7 +58,7 @@ public class MainActivity extends Activity {
     private String pendingTunnel = "";
     private String pendingHost = "";
     private String pendingSessionId = "";
-    private boolean pendingForceTunnel = false;
+    private int pendingRouteMode = ScreenCastService.ROUTE_AUTO;
 
     private final BeaconListener.Callback hostCallback = host -> ui.post(() -> {
         renderHostList();
@@ -109,7 +109,7 @@ public class MainActivity extends Activity {
         topBar.addView(redDot, dotLp);
 
         TextView title = new TextView(this);
-        title.setText("KEYWAKE  v0.9");
+        title.setText("KEYWAKE  v1.0");
         title.setTextColor(0xFFF2F2F5);
         title.setTextSize(22f);
         title.setLetterSpacing(0.14f);
@@ -117,7 +117,7 @@ public class MainActivity extends Activity {
         topBar.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText("默认 2K 无黑边自动全屏 · 绕 VPN 直连 · 零黑块提示");
+        sub.setText("穿透 Win 公用防火墙 · 默认 2K 无黑边自动全屏 · 绕 VPN 直连");
         sub.setTextColor(0xFF8E909A);
         sub.setTextSize(12.5f);
         sub.setPadding(0, dp(6), 0, dp(16));
@@ -316,7 +316,7 @@ public class MainActivity extends Activity {
 
         new Thread(() -> {
             ScreenCastService.RouteProbeResult pr =
-                    ScreenCastService.probeBestRoute(this, ipsCsv, port, tunnelUrl);
+                    ScreenCastService.probeBestRoute(this, ipsCsv, port, tunnelUrl, sessionId);
             ui.post(() -> {
                 probing = false;
                 if (!pr.ok) {
@@ -330,7 +330,9 @@ public class MainActivity extends Activity {
                 String resolvedSid = !pr.sessionId.isEmpty() ? pr.sessionId : sessionId;
                 String routeTip = pr.viaTunnel
                         ? ("跨网反代 · " + pr.rttMs + "ms")
-                        : ("内网直连 " + pr.bestIp + " · " + pr.rttMs + "ms");
+                        : (pr.viaReverseLan
+                                ? ("反向内网穿透(免改防火墙) · " + pr.rttMs + "ms")
+                                : ("内网直连 " + pr.bestIp + " · " + pr.rttMs + "ms"));
                 statusText.setTextColor(0xFF39D98A);
                 statusText.setText("● 握手已确认 [" + routeTip + "]，请在弹窗中选择投屏内容");
                 showInlineBanner("已连通 " + resolvedHost + " [" + routeTip + "]，确认即可开投", false);
@@ -340,7 +342,7 @@ public class MainActivity extends Activity {
                 pendingTunnel = pr.tunnelUrl;
                 pendingHost = resolvedHost;
                 pendingSessionId = resolvedSid;
-                pendingForceTunnel = pr.viaTunnel;
+                pendingRouteMode = pr.routeMode;
 
                 MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
                 if (mpm != null) {
@@ -375,7 +377,7 @@ public class MainActivity extends Activity {
                 svc.putExtra("tunnel_url", pendingTunnel);
                 svc.putExtra("host", pendingHost);
                 svc.putExtra("session_id", pendingSessionId);
-                svc.putExtra("force_tunnel", pendingForceTunnel);
+                svc.putExtra("route_mode", pendingRouteMode);
                 if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc);
                 else startService(svc);
                 refreshUI();

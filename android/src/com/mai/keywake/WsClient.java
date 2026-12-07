@@ -8,8 +8,10 @@ import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
 import javax.net.SocketFactory;
 import javax.net.ssl.SSLSocket;
@@ -40,6 +42,7 @@ public final class WsClient {
     private OutputStream rawOut;
     private byte[] frameScratch = new byte[512 * 1024];
     private volatile boolean connected;
+    private boolean maskOutgoing = true;
 
     public WsClient(String host, int port, String path, boolean useTls, Listener listener) {
         this(host, port, path, useTls, null, listener);
@@ -52,6 +55,74 @@ public final class WsClient {
         this.useTls = useTls;
         this.socketFactory = sf;
         this.listener = listener;
+    }
+
+    /**
+     * 反向出站内网接入：在平板临时 ServerSocket 上等待 Windows 主动出站拨号连入，
+     * 校验鉴权 Token 并完成 RFC 6455 101 握手，100% 穿透 Windows 公用网络入站防火墙！
+     */
+    public static WsClient acceptReverse(ServerSocket srv, String expectedToken, int timeoutMs, Listener listener) throws IOException {
+        srv.setSoTimeout(timeoutMs);
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            int rem = (int) Math.max(200L, deadline - System.currentTimeMillis());
+            srv.setSoTimeout(rem);
+            Socket sock = srv.accept();
+            try {
+                sock.setTcpNoDelay(true);
+                sock.setSendBufferSize(512 * 1024);
+                sock.setReceiveBufferSize(64 * 1024);
+                sock.setSoTimeout(3000);
+                DataInputStream in = new DataInputStream(new BufferedInputStream(sock.getInputStream(), 16384));
+                OutputStream out = sock.getOutputStream();
+
+                String reqLine = readHttpLine(in);
+                if (reqLine == null || !reqLine.startsWith("GET ")) {
+                    sock.close();
+                    continue;
+                }
+                if (expectedToken != null && !expectedToken.isEmpty() && !reqLine.contains("token=" + expectedToken)) {
+                    out.write("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                    out.flush();
+                    sock.close();
+                    continue;
+                }
+                String wsKey = "";
+                String line;
+                while ((line = readHttpLine(in)) != null && !line.isEmpty()) {
+                    if (line.toLowerCase().startsWith("sec-websocket-key:")) {
+                        wsKey = line.substring(line.indexOf(':') + 1).trim();
+                    }
+                }
+                if (wsKey.isEmpty()) {
+                    sock.close();
+                    continue;
+                }
+                MessageDigest sha1 = MessageDigest.getInstance("SHA-1");
+                byte[] digest = sha1.digest((wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").getBytes(StandardCharsets.US_ASCII));
+                String accept = Base64.encodeToString(digest, Base64.NO_WRAP);
+                String resp = "HTTP/1.1 101 Switching Protocols\r\n"
+                        + "Upgrade: websocket\r\n"
+                        + "Connection: Upgrade\r\n"
+                        + "Sec-WebSocket-Accept: " + accept + "\r\n\r\n";
+                out.write(resp.getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+                sock.setSoTimeout(0);
+
+                String peerIp = sock.getInetAddress() != null ? sock.getInetAddress().getHostAddress() : "reverse-pc";
+                WsClient client = new WsClient(peerIp, sock.getPort(), "/ws/reverse", false, null, listener);
+                client.socket = sock;
+                client.rawOut = out;
+                client.maskOutgoing = false; // 反向接入时平板扮演 WS 服务端，发送非掩码帧
+                client.connected = true;
+                Log.i("KeyWake", "Reverse WS accepted from PC: " + peerIp + ":" + sock.getPort());
+                new Thread(() -> client.readLoop(in), "KeyWake-RevWsReader").start();
+                return client;
+            } catch (Exception e) {
+                try { sock.close(); } catch (Exception ignored) {}
+            }
+        }
+        throw new IOException("reverse accept timeout");
     }
 
     public void connect(int timeoutMs) throws IOException {
@@ -117,12 +188,25 @@ public final class WsClient {
                 int b1 = in.read();
                 if (b0 < 0 || b1 < 0) break;
                 int opcode = b0 & 0x0F;
+                boolean masked = (b1 & 0x80) != 0;
                 long len = b1 & 0x7F;
                 if (len == 126) len = in.readUnsignedShort();
                 else if (len == 127) len = in.readLong();
                 if (len > 4 * 1024 * 1024) break;
+                byte[] maskKey = null;
+                if (masked) {
+                    maskKey = new byte[4];
+                    in.readFully(maskKey);
+                }
                 byte[] payload = new byte[(int) len];
-                if (len > 0) in.readFully(payload);
+                if (len > 0) {
+                    in.readFully(payload);
+                    if (masked && maskKey != null) {
+                        for (int i = 0; i < payload.length; i++) {
+                            payload[i] ^= maskKey[i & 3];
+                        }
+                    }
+                }
 
                 if (opcode == 0x8) {
                     break;
@@ -155,7 +239,9 @@ public final class WsClient {
         if (!connected) throw new IOException("not connected");
         synchronized (writeLock) {
             if (!connected) throw new IOException("not connected");
-            int hdrLen = (len < 126 ? 2 : (len <= 65535 ? 4 : 10)) + 4;
+            int maskBytes = maskOutgoing ? 4 : 0;
+            int maskFlag = maskOutgoing ? 0x80 : 0x00;
+            int hdrLen = (len < 126 ? 2 : (len <= 65535 ? 4 : 10)) + maskBytes;
             int total = hdrLen + len;
             if (frameScratch.length < total) {
                 frameScratch = new byte[total + 131072];
@@ -163,23 +249,25 @@ public final class WsClient {
             int p = 0;
             frameScratch[p++] = (byte) (0x80 | (opcode & 0x0F));
             if (len < 126) {
-                frameScratch[p++] = (byte) (0x80 | len);
+                frameScratch[p++] = (byte) (maskFlag | len);
             } else if (len <= 65535) {
-                frameScratch[p++] = (byte) (0x80 | 126);
+                frameScratch[p++] = (byte) (maskFlag | 126);
                 frameScratch[p++] = (byte) ((len >>> 8) & 0xFF);
                 frameScratch[p++] = (byte) (len & 0xFF);
             } else {
-                frameScratch[p++] = (byte) (0x80 | 127);
+                frameScratch[p++] = (byte) (maskFlag | 127);
                 long l = len;
                 for (int i = 7; i >= 0; i--) {
                     frameScratch[p++] = (byte) ((l >>> (8 * i)) & 0xFF);
                 }
             }
-            // 零掩码快速路径
-            frameScratch[p++] = 0;
-            frameScratch[p++] = 0;
-            frameScratch[p++] = 0;
-            frameScratch[p++] = 0;
+            if (maskOutgoing) {
+                // 零掩码快速路径
+                frameScratch[p++] = 0;
+                frameScratch[p++] = 0;
+                frameScratch[p++] = 0;
+                frameScratch[p++] = 0;
+            }
             if (len > 0) {
                 System.arraycopy(data, off, frameScratch, p, len);
             }

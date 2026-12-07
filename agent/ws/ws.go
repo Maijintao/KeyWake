@@ -2,10 +2,13 @@ package ws
 
 import (
 	"bufio"
+	"context"
+	"crypto/rand"
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -23,12 +26,59 @@ const (
 
 const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
-// Conn 表示一条基于纯标准库实现的 RFC 6455 WebSocket 服务端连接。
+// Conn 表示一条基于纯标准库实现的 RFC 6455 WebSocket 连接（同时支持服务端接入与主动出站反连客户端）。
 type Conn struct {
-	netConn net.Conn
-	br      *bufio.Reader
-	wmu     sync.Mutex
-	closed  bool
+	netConn  net.Conn
+	br       *bufio.Reader
+	wmu      sync.Mutex
+	closed   bool
+	isClient bool
+}
+
+// Dial 主动出站发起 RFC 6455 WebSocket 连接（用于 Windows 公用网络下主动出站反连平板，100% 绕开入站防火墙）。
+func Dial(ctx context.Context, hostPort, path string) (*Conn, error) {
+	var d net.Dialer
+	nc, err := d.DialContext(ctx, "tcp", hostPort)
+	if err != nil {
+		return nil, err
+	}
+	if tc, ok := nc.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+		_ = tc.SetReadBuffer(512 * 1024)
+		_ = tc.SetWriteBuffer(512 * 1024)
+	}
+	keyBytes := make([]byte, 16)
+	_, _ = rand.Read(keyBytes)
+	wsKey := base64.StdEncoding.EncodeToString(keyBytes)
+
+	req := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n",
+		path, hostPort, wsKey)
+	if _, err := nc.Write([]byte(req)); err != nil {
+		_ = nc.Close()
+		return nil, err
+	}
+
+	br := bufio.NewReaderSize(nc, 64*1024)
+	statusLine, err := br.ReadString('\n')
+	if err != nil || !strings.Contains(statusLine, "101") {
+		_ = nc.Close()
+		return nil, fmt.Errorf("reverse ws handshake failed: %s (%v)", strings.TrimSpace(statusLine), err)
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			_ = nc.Close()
+			return nil, err
+		}
+		if strings.TrimSpace(line) == "" {
+			break
+		}
+	}
+	return &Conn{
+		netConn:  nc,
+		br:       br,
+		isClient: true,
+	}, nil
 }
 
 // Upgrade 将标准 HTTP 请求升级为 WebSocket 连接。
@@ -138,7 +188,7 @@ func (c *Conn) ReadMessage() (byte, []byte, error) {
 	}
 }
 
-// WriteFrame 线程安全地发送一个服务端帧（非掩码）。
+// WriteFrame 线程安全地发送一个 WebSocket 帧（服务端非掩码，反向客户端自动附零掩码头）。
 func (c *Conn) WriteFrame(opcode byte, payload []byte) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
@@ -146,21 +196,33 @@ func (c *Conn) WriteFrame(opcode byte, payload []byte) error {
 		return net.ErrClosed
 	}
 
-	var head [10]byte
+	var head [14]byte
 	head[0] = 0x80 | (opcode & 0x0F)
+	maskBit := byte(0)
+	if c.isClient {
+		maskBit = 0x80
+	}
 	n := len(payload)
 	hl := 2
 	switch {
 	case n < 126:
-		head[1] = byte(n)
+		head[1] = maskBit | byte(n)
 	case n <= 65535:
-		head[1] = 126
+		head[1] = maskBit | 126
 		binary.BigEndian.PutUint16(head[2:4], uint16(n))
 		hl = 4
 	default:
-		head[1] = 127
+		head[1] = maskBit | 127
 		binary.BigEndian.PutUint64(head[2:10], uint64(n))
 		hl = 10
+	}
+	if c.isClient {
+		// 局域网直连零掩码快速路径（4 字节均为 0）
+		head[hl] = 0
+		head[hl+1] = 0
+		head[hl+2] = 0
+		head[hl+3] = 0
+		hl += 4
 	}
 
 	if _, err := c.netConn.Write(head[:hl]); err != nil {
