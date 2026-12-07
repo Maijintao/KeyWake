@@ -1,6 +1,7 @@
 package capture
 
 import (
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -17,22 +18,38 @@ func OpenPath(path string) error {
 	return exec.Command("xdg-open", path).Start()
 }
 
-// OpenBrowser 自动在讲台电脑拉起默认浏览器全屏大屏展示页。
+// OpenBrowser 自动在讲台电脑弹出全屏大屏展示窗口（优先无地址栏沉浸窗口，失败必定回退默认浏览器）。
 func OpenBrowser(url string) {
 	if runtime.GOOS == "windows" {
-		// 优先尝试 Edge / Chrome 的无地址栏 App 沉浸窗口模式，失败自动回退默认浏览器
-		if err := exec.Command("cmd", "/c", "start", "", "msedge", "--app="+url).Start(); err == nil {
-			return
+		// 优先尝试系统自带 Edge 的无地址栏 App 窗口模式
+		edgePaths := []string{
+			`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`,
+			`C:\Program Files\Microsoft\Edge\Application\msedge.exe`,
+			`C:\Program Files\Google\Chrome\Application\chrome.exe`,
+		}
+		for _, p := range edgePaths {
+			if _, err := os.Stat(p); err == nil {
+				if err := exec.Command(p, "--app="+url, "--start-maximized").Start(); err == nil {
+					return
+				}
+			}
 		}
 		_ = exec.Command("cmd", "/c", "start", "", url).Start()
 		return
 	}
 	if runtime.GOOS == "darwin" {
-		// 若装有 Chrome，直接以纯净无地址栏窗口打开；否则用系统默认浏览器
-		if err := exec.Command("open", "-na", "Google Chrome", "--args", "--app="+url).Start(); err == nil {
-			return
+		// 优先 Chrome / Edge 无地址栏沉浸窗口，确认 App 存在且 Run 成功，否则回退默认浏览器
+		if _, err := os.Stat("/Applications/Google Chrome.app"); err == nil {
+			if err := exec.Command("open", "-na", "Google Chrome", "--args", "--app="+url).Run(); err == nil {
+				return
+			}
 		}
-		_ = exec.Command("open", url).Start()
+		if _, err := os.Stat("/Applications/Microsoft Edge.app"); err == nil {
+			if err := exec.Command("open", "-na", "Microsoft Edge", "--args", "--app="+url).Run(); err == nil {
+				return
+			}
+		}
+		_ = exec.Command("open", url).Run()
 		return
 	}
 	_ = exec.Command("xdg-open", url).Start()

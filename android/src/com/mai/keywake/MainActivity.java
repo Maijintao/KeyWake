@@ -42,6 +42,7 @@ public class MainActivity extends Activity {
 
     private static final int REQ_MEDIA_PROJ = 9101;
     private static final int REQ_PICK_FILE = 9102;
+    private static final String PREF_HISTORY = "keywake_host_history";
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Map<String, BeaconListener.DiscoveredHost> hosts = new LinkedHashMap<>();
@@ -183,8 +184,35 @@ public class MainActivity extends Activity {
         root.addView(hostListContainer);
 
         setContentView(scroll);
+        loadRememberedHost();
         refreshUI();
         renderHostList();
+    }
+
+    private void loadRememberedHost() {
+        android.content.SharedPreferences sp = getSharedPreferences(PREF_HISTORY, Context.MODE_PRIVATE);
+        String ip = sp.getString("last_ip", "");
+        int port = sp.getInt("last_port", KeyIdentity.DEFAULT_SERVICE_PORT);
+        String name = sp.getString("last_host", "");
+        String os = sp.getString("last_os", "pc");
+        if (!ip.isEmpty() && !hosts.containsKey(ip + ":" + port)) {
+            hosts.put(ip + ":" + port, new BeaconListener.DiscoveredHost(
+                    KeyIdentity.load(this).keyId,
+                    name.isEmpty() ? ip : name,
+                    os + " · 历史记忆",
+                    ip, port, 0L));
+        }
+    }
+
+    private void saveRememberedHost(String ip, int port, String host, String os) {
+        if (ip == null || ip.isEmpty()) return;
+        String cleanOs = os == null ? "pc" : os.replace(" · 历史记忆", "");
+        getSharedPreferences(PREF_HISTORY, Context.MODE_PRIVATE).edit()
+                .putString("last_ip", ip)
+                .putInt("last_port", port)
+                .putString("last_host", host == null ? ip : host)
+                .putString("last_os", cleanOs)
+                .apply();
     }
 
     @Override
@@ -212,6 +240,7 @@ public class MainActivity extends Activity {
 
     private void onHostFound(BeaconListener.DiscoveredHost host) {
         hosts.put(host.ip + ":" + host.port, host);
+        saveRememberedHost(host.ip, host.port, host.host, host.os);
         renderHostList();
 
         // 若已经开启了硬件投屏待命且尚未连上电脑，1 秒内自动认主把 60fps 画面送过去！
@@ -226,13 +255,20 @@ public class MainActivity extends Activity {
         pendingIp = ip == null ? "" : ip;
         pendingPort = port;
         pendingHost = hostName == null ? "" : hostName;
+        if (!pendingIp.isEmpty()) {
+            saveRememberedHost(pendingIp, pendingPort, pendingHost, "pc");
+        }
+        Toast.makeText(this, "正在请求系统屏幕投射授权...", Toast.LENGTH_SHORT).show();
         MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
         if (mpm != null) {
             startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJ);
+        } else {
+            Toast.makeText(this, "系统不支持 MediaProjection", Toast.LENGTH_LONG).show();
         }
     }
 
     private void switchCastTarget(String ip, int port, String hostName) {
+        Toast.makeText(this, "正在连接 " + hostName + " (" + ip + ":" + port + ")...", Toast.LENGTH_SHORT).show();
         Intent i = new Intent(this, ScreenCastService.class);
         i.setAction(ScreenCastService.ACTION_CONNECT_HOST);
         i.putExtra("ip", ip);

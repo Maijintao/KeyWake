@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -171,7 +172,22 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// 1. 启动局域网签名信标广播，自动呼叫预先绑定的 OPPO Pad Mini
+	// 先尝试绑定监听端口（若默认端口被旧进程占用则自动顺延至可用端口，绝不崩溃退出）
+	var ln net.Listener
+	basePort := cfg.Port
+	for p := basePort; p < basePort+15; p++ {
+		l, lerr := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", p))
+		if lerr == nil {
+			ln = l
+			cfg.Port = p
+			break
+		}
+	}
+	if ln == nil {
+		log.Fatalf("[KeyWake] 端口 %d-%d 均被占用，无法启动服务", basePort, basePort+14)
+	}
+
+	// 1. 启动局域网签名信标广播（携带实际绑定成功的端口）
 	go discovery.StartBroadcaster(ctx, cfg)
 
 	hub := newStreamHub()
@@ -283,9 +299,7 @@ func main() {
 		hub.notifyFileReceived(fname)
 	}))
 
-	addr := fmt.Sprintf("0.0.0.0:%d", cfg.Port)
 	srv := &http.Server{
-		Addr:              addr,
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
@@ -296,7 +310,7 @@ func main() {
 
 	if !*noBrowser {
 		go func() {
-			time.Sleep(350 * time.Millisecond)
+			time.Sleep(250 * time.Millisecond)
 			capture.OpenBrowser(localURL)
 		}()
 	}
@@ -308,7 +322,7 @@ func main() {
 		_ = srv.Shutdown(shCtx)
 	}()
 
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("[KeyWake] 服务启动失败: %v", err)
 	}
 	fmt.Println("\n[KeyWake] 已安全退出，讲台电脑零残留。")

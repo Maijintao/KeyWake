@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 拷贝到 /tmp 秒启，退出自动清理做到真·零残留
+# 自动清理上次可能残留的旧 KeyWake 后台进程，避免端口冲突
+pkill -f "/tmp/keywake\." 2>/dev/null || true
+sleep 0.2
+
 KW_DIR="$(cd "$(dirname "$0")" && pwd)"
 USB_ROOT="$(cd "$KW_DIR/.." && pwd)"
 ARCH="$(uname -m)"

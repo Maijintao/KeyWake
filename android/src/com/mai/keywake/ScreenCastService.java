@@ -191,7 +191,7 @@ public class ScreenCastService extends Service {
                 }
                 requestSyncFrame();
             } catch (Exception e) {
-                updateState("连接 " + targetIp + " 失败，继续待命...", "", targetPort, "");
+                updateState("连接 " + targetIp + ":" + targetPort + " 失败：" + e.getMessage(), "", targetPort, "");
             }
         }, "KeyWake-ConnectHost").start();
     }
