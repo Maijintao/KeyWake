@@ -215,6 +215,30 @@ func main() {
 	_, _ = rand.Read(rnd)
 	sessionID := fmt.Sprintf("S-%d-%s", time.Now().Unix(), strings.ToUpper(hex.EncodeToString(rnd)))
 
+	// 物理拔盘守卫：每秒检测 U 盘上的 key.json 是否仍在，拔出 U 盘 1 秒内自动退出停止广播，绝不残留抢平板！
+	go func() {
+		tk := time.NewTicker(time.Second)
+		defer tk.Stop()
+		missing := 0
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tk.C:
+				if _, err := os.Stat(keyPath); err != nil {
+					missing++
+					if missing >= 2 {
+						log.Println("[KeyWake] 检测到 U 盘已拔出，自动退出并释放本次演讲会话。")
+						stop()
+						return
+					}
+				} else {
+					missing = 0
+				}
+			}
+		}
+	}()
+
 	// 1. 启动局域网签名信标广播（携带唯一 sessionID 与实际绑定端口）
 	go discovery.StartBroadcaster(ctx, cfg, sessionID)
 
