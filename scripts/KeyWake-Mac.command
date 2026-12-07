@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# macOS exFAT U 盘默认可能受挂载权限限制，复制到 /tmp 秒启，退出自动清理做到真·零残留
-USB_ROOT="$(cd "$(dirname "$0")" && pwd)"
+# 拷贝到 /tmp 秒启，退出自动清理做到真·零残留
+KW_DIR="$(cd "$(dirname "$0")" && pwd)"
+USB_ROOT="$(cd "$KW_DIR/.." && pwd)"
 ARCH="$(uname -m)"
 if [ "$ARCH" = "arm64" ]; then
-  SRC_BIN="$USB_ROOT/.keywake/keywake-mac-arm64"
+  SRC_BIN="$KW_DIR/bin/keywake-mac-arm64"
 else
-  SRC_BIN="$USB_ROOT/.keywake/keywake-mac-amd64"
+  SRC_BIN="$KW_DIR/bin/keywake-mac-amd64"
 fi
-KEY_FILE="$USB_ROOT/.keywake/key.json"
+KEY_FILE="$KW_DIR/bin/key.json"
 
 TMP_DIR="$(mktemp -d /tmp/keywake.XXXXXX)"
 cleanup() {
