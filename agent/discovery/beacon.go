@@ -1,9 +1,12 @@
 package discovery
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log"
 	"net"
+	"net/http"
 	"os"
 	"runtime"
 	"sort"
@@ -13,7 +16,7 @@ import (
 	"github.com/mai/keywake/agent/identity"
 )
 
-// Beacon 是电脑端向局域网广播的签名认主信标。
+// Beacon 是电脑端广播/推送的签名认主信标（同时支持局域网 UDP 与跨网段加密信令）。
 type Beacon struct {
 	Version   int      `json:"v"`
 	KeyID     string   `json:"key_id"`
@@ -22,11 +25,12 @@ type Beacon struct {
 	OS        string   `json:"os"`
 	IPs       []string `json:"ips"`
 	Port      int      `json:"port"`
+	TunnelURL string   `json:"tunnel_url,omitempty"`
 	TS        int64    `json:"ts"`
 	Sig       string   `json:"sig"`
 }
 
-// LocalIPv4List 枚举当前机器所有活跃的非回环局域网 IPv4 地址（优先 Wi-Fi/以太网内网段）。
+// LocalIPv4List 枚举当前机器所有活跃的非回环局域网 IPv4 地址。
 func LocalIPv4List() []string {
 	ifaces, err := net.Interfaces()
 	if err != nil {
@@ -84,11 +88,8 @@ func ipPriority(ip string) int {
 	return 3
 }
 
-// broadcastTargets 计算所有活跃局域网网卡的定向广播地址 + 全局广播地址。
 func broadcastTargets(port int) []*net.UDPAddr {
-	targets := []*net.UDPAddr{
-		{IP: net.IPv4bcast, Port: port},
-	}
+	targets := []*net.UDPAddr{{IP: net.IPv4bcast, Port: port}}
 	seen := map[string]bool{"255.255.255.255": true}
 	ifaces, err := net.Interfaces()
 	if err != nil {
@@ -112,12 +113,7 @@ func broadcastTargets(port int) []*net.UDPAddr {
 			if v4 == nil || len(mask) != 4 || v4.IsLoopback() || v4.IsLinkLocalUnicast() {
 				continue
 			}
-			bcast := net.IPv4(
-				v4[0]|^mask[0],
-				v4[1]|^mask[1],
-				v4[2]|^mask[2],
-				v4[3]|^mask[3],
-			)
+			bcast := net.IPv4(v4[0]|^mask[0], v4[1]|^mask[1], v4[2]|^mask[2], v4[3]|^mask[3])
 			s := bcast.String()
 			if !seen[s] {
 				seen[s] = true
@@ -128,35 +124,38 @@ func broadcastTargets(port int) []*net.UDPAddr {
 	return targets
 }
 
-// StartBroadcaster 持续广播携带本次启动唯一 session_id 与 HMAC 签名的认主信标。
-func StartBroadcaster(ctx context.Context, cfg *identity.KeyConfig, sessionID string) {
+func buildBeacon(cfg *identity.KeyConfig, sessionID, tunnelURL string) Beacon {
+	hostname, _ := os.Hostname()
+	if hostname == "" {
+		hostname = "KeyWake-Host"
+	}
+	ts := time.Now().Unix()
+	return Beacon{
+		Version:   2,
+		KeyID:     cfg.KeyID,
+		SessionID: sessionID,
+		Host:      hostname,
+		OS:        runtime.GOOS,
+		IPs:       LocalIPv4List(),
+		Port:      cfg.Port,
+		TunnelURL: tunnelURL,
+		TS:        ts,
+		Sig:       cfg.SignBeacon(ts, cfg.Port),
+	}
+}
+
+// StartBroadcaster 持续向局域网广播签名认主信标。
+func StartBroadcaster(ctx context.Context, cfg *identity.KeyConfig, sessionID string, getTunnel func() string) {
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
 	if err != nil {
 		return
 	}
 	defer conn.Close()
 
-	hostname, _ := os.Hostname()
-	if hostname == "" {
-		hostname = "KeyWake-Host"
-	}
-
 	sendOnce := func() {
-		ips := LocalIPv4List()
-		if len(ips) == 0 {
+		b := buildBeacon(cfg, sessionID, getTunnel())
+		if len(b.IPs) == 0 && b.TunnelURL == "" {
 			return
-		}
-		ts := time.Now().Unix()
-		b := Beacon{
-			Version:   1,
-			KeyID:     cfg.KeyID,
-			SessionID: sessionID,
-			Host:      hostname,
-			OS:        runtime.GOOS,
-			IPs:       ips,
-			Port:      cfg.Port,
-			TS:        ts,
-			Sig:       cfg.SignBeacon(ts, cfg.Port),
 		}
 		raw, err := json.Marshal(b)
 		if err != nil {
@@ -177,6 +176,53 @@ func StartBroadcaster(ctx context.Context, cfg *identity.KeyConfig, sessionID st
 			return
 		case <-ticker.C:
 			sendOnce()
+		}
+	}
+}
+
+// StartCloudSignaler 通过免账号公共信令 (ntfy.sh) 定期推送 AES-256-GCM 端到端加密后的电脑最新地址与反代隧道，
+// 彻底穿透校园网 VLAN / 跨网段隔离，且第三方抓包只能看到不可解密的随机密文。
+func StartCloudSignaler(ctx context.Context, cfg *identity.KeyConfig, sessionID string, getTunnel func() string, trigger <-chan struct{}) {
+	topic := cfg.CloudTopic()
+	endpoint := "https://ntfy.sh/" + topic
+	client := &http.Client{Timeout: 6 * time.Second}
+
+	pushOnce := func() {
+		b := buildBeacon(cfg, sessionID, getTunnel())
+		plain, err := json.Marshal(b)
+		if err != nil {
+			return
+		}
+		cipherB64, err := cfg.EncryptSignal(plain)
+		if err != nil {
+			return
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewBufferString(cipherB64))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Title", "kw")
+		resp, err := client.Do(req)
+		if err != nil {
+			return
+		}
+		_ = resp.Body.Close()
+	}
+
+	pushOnce()
+	log.Printf("[KeyWake] 跨网段隐形加密信令已就绪 (AES-256-GCM E2EE)")
+
+	ticker := time.NewTicker(8 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-trigger:
+			pushOnce()
+		case <-ticker.C:
+			pushOnce()
 		}
 	}
 }

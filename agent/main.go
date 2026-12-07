@@ -24,6 +24,7 @@ import (
 	"github.com/mai/keywake/agent/discovery"
 	"github.com/mai/keywake/agent/identity"
 	"github.com/mai/keywake/agent/transfer"
+	"github.com/mai/keywake/agent/tunnel"
 	"github.com/mai/keywake/agent/web"
 	"github.com/mai/keywake/agent/ws"
 )
@@ -169,6 +170,7 @@ func main() {
 	keyPathFlag := flag.String("key", "", "预绑定 Pad 身份钥匙路径")
 	usbRootFlag := flag.String("usb", "", "U 盘根目录")
 	portFlag := flag.Int("port", 0, "监听端口")
+	cfBinFlag := flag.String("cf", "", "便携 cloudflared 路径（用于跨网段零配置自动反代）")
 	noBrowser := flag.Bool("no-browser", false, "启动时不自动打开电脑大屏展示页")
 	flag.Parse()
 
@@ -239,8 +241,32 @@ func main() {
 		}
 	}()
 
-	// 1. 启动局域网签名信标广播（携带唯一 sessionID 与实际绑定端口）
-	go discovery.StartBroadcaster(ctx, cfg, sessionID)
+	var tunnelMu sync.RWMutex
+	var tunnelURL string
+	getTunnel := func() string {
+		tunnelMu.RLock()
+		defer tunnelMu.RUnlock()
+		return tunnelURL
+	}
+	signalTrigger := make(chan struct{}, 4)
+
+	// 1. 启动局域网签名信标广播（同 Wi-Fi 优先 <15ms 直连）
+	go discovery.StartBroadcaster(ctx, cfg, sessionID, getTunnel)
+
+	// 2. 启动跨网段端到端加密公共信令（彻底无视校园网 VLAN / 5G 隔离）
+	go discovery.StartCloudSignaler(ctx, cfg, sessionID, getTunnel, signalTrigger)
+
+	// 3. 后台自动拉起免账号 Cloudflare Quick Tunnel 反代，就绪后 0.1 秒推送加密信令通知平板！
+	cfBin := tunnel.FindBinary(strings.TrimSpace(*cfBinFlag), exeDir)
+	go tunnel.StartQuickTunnel(ctx, cfBin, cfg.Port, func(u string) {
+		tunnelMu.Lock()
+		tunnelURL = u
+		tunnelMu.Unlock()
+		select {
+		case signalTrigger <- struct{}{}:
+		default:
+		}
+	})
 
 	hub := newStreamHub()
 	fsHandler := &transfer.Handler{USBRoot: usbRoot}
@@ -281,13 +307,15 @@ func main() {
 		host, _ := os.Hostname()
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"key_id": cfg.KeyID,
-			"host":   host,
-			"os":     runtime.GOOS,
-			"arch":   runtime.GOARCH,
-			"ips":    discovery.LocalIPv4List(),
-			"port":   cfg.Port,
-			"mode":   "pad_to_pc_h264",
+			"key_id":     cfg.KeyID,
+			"session_id": sessionID,
+			"host":       host,
+			"os":         runtime.GOOS,
+			"arch":       runtime.GOARCH,
+			"ips":        discovery.LocalIPv4List(),
+			"port":       cfg.Port,
+			"tunnel_url": getTunnel(),
+			"mode":       "pad_to_pc_h264",
 		})
 	}))
 

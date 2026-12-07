@@ -2,11 +2,15 @@ package com.mai.keywake;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.util.Base64;
 import java.io.BufferedReader;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import javax.crypto.Cipher;
 import javax.crypto.Mac;
+import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 import org.json.JSONObject;
 
@@ -92,6 +96,40 @@ public final class KeyIdentity {
         if (Math.abs(nowSec - ts) > 300) return false;
         String expected = hmacSha256(secret, recvKeyId + "|" + ts + "|" + beaconPort);
         return constantTimeEquals(expected, sig);
+    }
+
+    /** 派生与 Go 端完全一致的隐形跨网信令频道名 */
+    public String cloudTopic() {
+        byte[] hash = sha256(("topic|" + keyId + "|" + secret).getBytes(StandardCharsets.UTF_8));
+        StringBuilder sb = new StringBuilder("kw-");
+        for (int i = 0; i < 14 && i < hash.length; i++) {
+            sb.append(String.format("%02x", hash[i]));
+        }
+        return sb.toString();
+    }
+
+    /** 使用 AES-256-GCM 解密跨网段公共信令密文 */
+    public String decryptSignal(String b64) {
+        try {
+            byte[] raw = Base64.decode(b64.trim(), Base64.DEFAULT);
+            if (raw.length < 28) return null;
+            byte[] keyBytes = sha256(("enc|" + secret).getBytes(StandardCharsets.UTF_8));
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            GCMParameterSpec spec = new GCMParameterSpec(128, raw, 0, 12);
+            cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(keyBytes, "AES"), spec);
+            byte[] plain = cipher.doFinal(raw, 12, raw.length - 12);
+            return new String(plain, StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static byte[] sha256(byte[] in) {
+        try {
+            return MessageDigest.getInstance("SHA-256").digest(in);
+        } catch (Exception e) {
+            return new byte[32];
+        }
     }
 
     private static String hmacSha256(String secret, String msg) {

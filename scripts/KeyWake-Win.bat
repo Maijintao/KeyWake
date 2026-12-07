@@ -1,12 +1,14 @@
 @echo off
-title KeyWake v0.2
+title KeyWake v0.5
 taskkill /F /IM keywake-win-amd64.exe >nul 2>&1
+taskkill /F /IM cloudflared-win-amd64.exe >nul 2>&1
 set "EXE=%~dp0bin\keywake-win-amd64.exe"
 set "KEY=%~dp0bin\key.json"
+set "CF=%~dp0bin\cloudflared-win-amd64.exe"
 if not exist "%EXE%" (
   echo [KeyWake] Missing binary: "%EXE%"
   pause
   exit /b 1
 )
-"%EXE%" -key "%KEY%" -usb "%~dp0.."
+"%EXE%" -key "%KEY%" -usb "%~dp0.." -cf "%CF%"
 pause

@@ -49,6 +49,7 @@ public class MainActivity extends Activity {
 
     private String pendingIp = "";
     private int pendingPort = KeyIdentity.DEFAULT_SERVICE_PORT;
+    private String pendingTunnel = "";
     private String pendingHost = "";
     private String pendingSessionId = "";
 
@@ -101,7 +102,7 @@ public class MainActivity extends Activity {
         topBar.addView(redDot, dotLp);
 
         TextView title = new TextView(this);
-        title.setText("KEYWAKE  v0.4");
+        title.setText("KEYWAKE  v0.5");
         title.setTextColor(0xFFF2F2F5);
         title.setTextSize(22f);
         title.setLetterSpacing(0.14f);
@@ -109,7 +110,7 @@ public class MainActivity extends Activity {
         topBar.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText("严格握手校验 · 实时 FPS 心跳回执 · 跟随最新 U 盘会话秒切");
+        sub.setText("零配置跨网自动反代 · 无视校园网隔离 · 100% 跟随最新 U 盘");
         sub.setTextColor(0xFF8E909A);
         sub.setTextSize(12.5f);
         sub.setPadding(0, dp(6), 0, dp(22));
@@ -152,9 +153,9 @@ public class MainActivity extends Activity {
             } else {
                 BeaconListener.DiscoveredHost latest = BeaconListener.getLatestHost();
                 if (latest != null) {
-                    requestCastPermission(latest.ip, latest.port, latest.host, latest.sessionId);
+                    requestCastPermission(latest.ip, latest.port, latest.tunnelUrl, latest.host, latest.sessionId);
                 } else {
-                    requestCastPermission("", KeyIdentity.DEFAULT_SERVICE_PORT, "", "");
+                    requestCastPermission("", KeyIdentity.DEFAULT_SERVICE_PORT, "", "", "");
                 }
             }
         });
@@ -227,9 +228,10 @@ public class MainActivity extends Activity {
         ui.removeCallbacks(refreshTicker);
     }
 
-    private void requestCastPermission(String ip, int port, String hostName, String sessionId) {
+    private void requestCastPermission(String ip, int port, String tunnelUrl, String hostName, String sessionId) {
         pendingIp = ip == null ? "" : ip;
         pendingPort = port;
+        pendingTunnel = tunnelUrl == null ? "" : tunnelUrl;
         pendingHost = hostName == null ? "" : hostName;
         pendingSessionId = sessionId == null ? "" : sessionId;
         MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
@@ -238,11 +240,12 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void switchCastTarget(String ip, int port, String hostName, String sessionId) {
+    private void switchCastTarget(String ip, int port, String tunnelUrl, String hostName, String sessionId) {
         Intent i = new Intent(this, ScreenCastService.class);
         i.setAction(ScreenCastService.ACTION_CONNECT_HOST);
         i.putExtra("ip", ip);
         i.putExtra("port", port);
+        i.putExtra("tunnel_url", tunnelUrl);
         i.putExtra("host", hostName);
         i.putExtra("session_id", sessionId);
         startService(i);
@@ -259,6 +262,7 @@ public class MainActivity extends Activity {
                 svc.putExtra("result_data", data);
                 svc.putExtra("ip", pendingIp);
                 svc.putExtra("port", pendingPort);
+                svc.putExtra("tunnel_url", pendingTunnel);
                 svc.putExtra("host", pendingHost);
                 svc.putExtra("session_id", pendingSessionId);
                 if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc);
@@ -273,8 +277,7 @@ public class MainActivity extends Activity {
     }
 
     private void openFilePickerForUpload() {
-        String ip = resolveActiveIp();
-        if (ip.isEmpty()) {
+        if (resolveUploadBaseUrl().isEmpty()) {
             Toast.makeText(this, "当前没有在线的 U 盘演讲电脑", Toast.LENGTH_SHORT).show();
             return;
         }
@@ -284,17 +287,33 @@ public class MainActivity extends Activity {
         startActivityForResult(i, REQ_PICK_FILE);
     }
 
+    private String resolveUploadBaseUrl() {
+        if (ScreenCastService.isHandshakeOk()) {
+            if (ScreenCastService.isViaTunnel() && !ScreenCastService.getConnectedTunnel().isEmpty()) {
+                return ScreenCastService.getConnectedTunnel();
+            }
+            if (!ScreenCastService.getConnectedIp().isEmpty()) {
+                return "http://" + ScreenCastService.getConnectedIp() + ":" + ScreenCastService.getConnectedPort();
+            }
+        }
+        BeaconListener.DiscoveredHost latest = BeaconListener.getLatestHost();
+        if (latest != null) {
+            if (!latest.tunnelUrl.isEmpty()) return latest.tunnelUrl;
+            if (!latest.ip.isEmpty()) return "http://" + latest.ip + ":" + latest.port;
+        }
+        return "";
+    }
+
     private void uploadUriToComputer(Uri uri) {
-        String ip = resolveActiveIp();
-        int port = resolveActivePort();
-        if (ip.isEmpty()) return;
+        String baseUrl = resolveUploadBaseUrl();
+        if (baseUrl.isEmpty()) return;
         String fileName = queryDisplayName(uri);
-        Toast.makeText(this, "正在极速推送 " + fileName + " 到讲台电脑...", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, "正在推送 " + fileName + " 到讲台电脑...", Toast.LENGTH_SHORT).show();
 
         new Thread(() -> {
             try {
                 KeyIdentity id = KeyIdentity.load(this);
-                String targetUrl = "http://" + ip + ":" + port + "/api/fs/upload?open=1&filename="
+                String targetUrl = baseUrl + "/api/fs/upload?open=1&filename="
                         + Uri.encode(fileName) + "&token=" + Uri.encode(id.sessionToken());
                 HttpURLConnection conn = (HttpURLConnection) new URL(targetUrl).openConnection();
                 conn.setRequestMethod("POST");
@@ -416,7 +435,8 @@ public class MainActivity extends Activity {
             info.addView(name);
 
             TextView meta = new TextView(this);
-            meta.setText(h.ip + ":" + h.port + " · 会话 " + h.sessionId);
+            String tunTag = !h.tunnelUrl.isEmpty() ? " · ✦ 跨网反代就绪" : " · 局域网";
+            meta.setText(h.ip + ":" + h.port + tunTag);
             meta.setTextColor(0xFF8E909A);
             meta.setTextSize(11.5f);
             meta.setPadding(0, dp(3), 0, 0);
@@ -425,9 +445,9 @@ public class MainActivity extends Activity {
             item.addView(info, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
             Button go = makePillBtn("握手投屏", true, v -> {
                 if (ScreenCastService.isRunning()) {
-                    switchCastTarget(h.ip, h.port, h.host, h.sessionId);
+                    switchCastTarget(h.ip, h.port, h.tunnelUrl, h.host, h.sessionId);
                 } else {
-                    requestCastPermission(h.ip, h.port, h.host, h.sessionId);
+                    requestCastPermission(h.ip, h.port, h.tunnelUrl, h.host, h.sessionId);
                 }
             });
             item.addView(go);
@@ -456,8 +476,8 @@ public class MainActivity extends Activity {
                         ip = parts[0].trim();
                         try { port = Integer.parseInt(parts[1].trim()); } catch (Exception ignored) {}
                     }
-                    if (ScreenCastService.isRunning()) switchCastTarget(ip, port, ip, "MANUAL-" + ip);
-                    else requestCastPermission(ip, port, ip, "MANUAL-" + ip);
+                    if (ScreenCastService.isRunning()) switchCastTarget(ip, port, "", ip, "MANUAL-" + ip);
+                    else requestCastPermission(ip, port, "", ip, "MANUAL-" + ip);
                 })
                 .setNegativeButton("取消", null)
                 .show();

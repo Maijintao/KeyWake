@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# KeyWake v0.2 一键构建脚本（零 CGO 全三端 + 同源密钥注入 Android 60FPS 硬编 APK）
+# KeyWake v0.5 一键构建脚本（含零配置跨网自动反代 cloudflared + 同源密钥注入 Android APK）
 # 用法: ./scripts/build-usb.sh [/Volumes/你的U盘]
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 USB_TARGET="${1:-}"
 DIST="$ROOT/dist"
+TP="$ROOT/third_party"
 KEY_LOCAL="$ROOT/.keywake/key.json"
 
-mkdir -p "$DIST" "$ROOT/.keywake" "$ROOT/android/assets"
+mkdir -p "$DIST" "$TP" "$ROOT/.keywake" "$ROOT/android/assets"
 
 if [ ! -f "$KEY_LOCAL" ]; then
   python3 - <<PY
@@ -32,7 +33,7 @@ echo "[1/3] 零 CGO 交叉编译 Mac(ARM64 + AMD64) 与 Windows(AMD64) 单文件
 (cd "$ROOT" && CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -ldflags="-s -w" -o "$DIST/keywake-mac-amd64" ./agent)
 (cd "$ROOT" && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o "$DIST/keywake-win-amd64.exe" ./agent)
 
-echo "[2/3] 注入同源钥匙并编译 OPPO Pad Mini 60FPS H.264 硬件投屏 APK..."
+echo "[2/3] 注入同源钥匙并编译 OPPO Pad Mini v0.5 跨网双模硬件投屏 APK..."
 cp "$KEY_LOCAL" "$ROOT/android/assets/default_key.json"
 chmod +x "$ROOT/android/build.sh" "$ROOT/scripts/KeyWake-Mac.command"
 "$ROOT/android/build.sh" --install
@@ -45,6 +46,8 @@ if [ -n "$USB_TARGET" ] && [ -d "$USB_TARGET" ]; then
   cp "$DIST/keywake-mac-arm64" "$KW_OUT/bin/"
   cp "$DIST/keywake-mac-amd64" "$KW_OUT/bin/"
   cp "$DIST/keywake-win-amd64.exe" "$KW_OUT/bin/"
+  [ -f "$TP/cloudflared-mac-arm64" ] && cp "$TP/cloudflared-mac-arm64" "$KW_OUT/bin/"
+  [ -f "$TP/cloudflared-win-amd64.exe" ] && cp "$TP/cloudflared-win-amd64.exe" "$KW_OUT/bin/"
   cp "$KEY_LOCAL" "$KW_OUT/bin/key.json"
   cp "$DIST/KeyWake.apk" "$KW_OUT/bin/KeyWake.apk"
   cp "$ROOT/scripts/KeyWake-Win.bat" "$KW_OUT/KeyWake-Win.bat"

@@ -2,9 +2,13 @@ package com.mai.keywake;
 
 import android.content.Context;
 import android.net.wifi.WifiManager;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
+import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -16,10 +20,10 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * 全局唯一单实例 U 盘认主信标中心（UDP 19730）：
- * - 整个 App 进程只绑定唯一一个 UDP Socket，彻底杜绝 Activity 与 Service 抢端口冲突；
- * - 识别每次插盘启动的唯一 session_id，永远把最新插入 U 盘的那台电脑置顶为当前演讲目标；
- * - 5 秒无心跳自动清理离线电脑，做到真正的即插即连、拔盘即忘。
+ * 全局唯一双通道 U 盘认主信标中心（v0.5）：
+ * 1. 局域网通道：UDP 19730（同 Wi-Fi 秒发现，<15ms 直连）
+ * 2. 跨网段隐形通道：长连 https://ntfy.sh/<SHA256隐形频道>/json（AES-256-GCM 端到端解密），
+ *    彻底无视校园网 VLAN / 5G 隔离，插上 U 盘自动回传最新电脑内网 IP 与免费公网反代地址！
  */
 public final class BeaconListener {
 
@@ -30,17 +34,19 @@ public final class BeaconListener {
         public final String os;
         public final String ip;
         public final int port;
+        public final String tunnelUrl;
         public final long bootTs;
         public final long seenAt;
 
         public DiscoveredHost(String keyId, String sessionId, String host, String os,
-                              String ip, int port, long bootTs, long seenAt) {
+                              String ip, int port, String tunnelUrl, long bootTs, long seenAt) {
             this.keyId = keyId;
             this.sessionId = sessionId;
             this.host = host;
             this.os = os;
-            this.ip = ip;
+            this.ip = ip == null ? "" : ip;
             this.port = port;
+            this.tunnelUrl = tunnelUrl == null ? "" : tunnelUrl;
             this.bootTs = bootTs;
             this.seenAt = seenAt;
         }
@@ -50,7 +56,8 @@ public final class BeaconListener {
         void onHostFound(DiscoveredHost host);
     }
 
-    private static final long HOST_TTL_MS = 5000L;
+    // 匹配 8s 云心跳周期，18s 无任何局域网或云端心跳自动清除离线电脑
+    private static final long HOST_TTL_MS = 18000L;
     private static final Object LOCK = new Object();
     private static final CopyOnWriteArrayList<Callback> CALLBACKS = new CopyOnWriteArrayList<>();
     private static final ConcurrentHashMap<String, DiscoveredHost> LIVE = new ConcurrentHashMap<>();
@@ -70,7 +77,6 @@ public final class BeaconListener {
         if (cb != null) CALLBACKS.remove(cb);
     }
 
-    /** 返回当前所有实时在线主机，按最新启动/最新心跳倒序排列（第 0 项永远是最新插 U 盘的那台！） */
     public static List<DiscoveredHost> getLiveHosts() {
         long now = System.currentTimeMillis();
         List<DiscoveredHost> list = new ArrayList<>();
@@ -88,7 +94,6 @@ public final class BeaconListener {
         return list;
     }
 
-    /** 直接返回最新插 U 盘且当前在线的那台电脑 */
     public static DiscoveredHost getLatestHost() {
         List<DiscoveredHost> list = getLiveHosts();
         return list.isEmpty() ? null : list.get(0);
@@ -108,7 +113,8 @@ public final class BeaconListener {
             } catch (Exception ignored) {
             }
 
-            Thread t = new Thread(() -> {
+            // 通道 1：局域网 UDP 19730 监听线程
+            new Thread(() -> {
                 try {
                     socket = new DatagramSocket(null);
                     socket.setReuseAddress(true);
@@ -121,17 +127,60 @@ public final class BeaconListener {
                         socket.receive(pkt);
                         String raw = new String(pkt.getData(), 0, pkt.getLength(), StandardCharsets.UTF_8);
                         String srcIp = pkt.getAddress() != null ? pkt.getAddress().getHostAddress() : "";
-                        handlePacket(appCtx, raw, srcIp);
+                        handleBeaconJson(appCtx, raw, srcIp);
                     }
                 } catch (Exception ignored) {
-                    running = false;
                 }
-            }, "KeyWake-GlobalBeaconHub");
-            t.start();
+            }, "KeyWake-LanBeacon").start();
+
+            // 通道 2：跨网段 AES-256-GCM 隐形公共信令订阅线程（无视校园网跨网段隔离！）
+            new Thread(() -> cloudSubscribeLoop(appCtx), "KeyWake-CloudSignal").start();
         }
     }
 
-    private static void handlePacket(Context appCtx, String raw, String srcIp) {
+    private static void cloudSubscribeLoop(Context appCtx) {
+        while (running) {
+            HttpURLConnection conn = null;
+            try {
+                KeyIdentity id = KeyIdentity.load(appCtx);
+                if (!id.isValid()) {
+                    Thread.sleep(3000L);
+                    continue;
+                }
+                String url = "https://ntfy.sh/" + id.cloudTopic() + "/json?since=25s";
+                conn = (HttpURLConnection) new URL(url).openConnection();
+                conn.setConnectTimeout(8000);
+                conn.setReadTimeout(65000);
+                conn.setRequestProperty("Accept", "application/x-ndjson");
+                if (conn.getResponseCode() == 200) {
+                    try (BufferedReader br = new BufferedReader(
+                            new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                        String line;
+                        while (running && (line = br.readLine()) != null) {
+                            if (line.trim().isEmpty()) continue;
+                            try {
+                                JSONObject ev = new JSONObject(line);
+                                if (!"message".equals(ev.optString("event", ""))) continue;
+                                String cipherB64 = ev.optString("message", "");
+                                if (cipherB64.isEmpty()) continue;
+                                String plain = id.decryptSignal(cipherB64);
+                                if (plain != null && !plain.isEmpty()) {
+                                    handleBeaconJson(appCtx, plain, "");
+                                }
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+            try { Thread.sleep(2000L); } catch (InterruptedException e) { break; }
+        }
+    }
+
+    private static void handleBeaconJson(Context appCtx, String raw, String srcIp) {
         try {
             JSONObject obj = new JSONObject(raw);
             String keyId = obj.optString("key_id", "");
@@ -149,13 +198,13 @@ public final class BeaconListener {
                 JSONArray ips = obj.optJSONArray("ips");
                 if (ips != null && ips.length() > 0) ip = ips.optString(0, "");
             }
-            if (ip == null || ip.isEmpty()) return;
+            String tunnelUrl = obj.optString("tunnel_url", "").trim();
+            if ((ip == null || ip.isEmpty()) && tunnelUrl.isEmpty()) return;
 
             String host = obj.optString("host", "KeyWake-PC");
             String os = obj.optString("os", "unknown");
-            String sessionId = obj.optString("session_id", ip + ":" + port);
+            String sessionId = obj.optString("session_id", (ip != null ? ip : "") + ":" + port);
 
-            // 解析 session_id 中的启动时间戳（S-<unixSec>-<hex>），确保新插盘启动的电脑永远排第一
             long bootTs = ts;
             if (sessionId.startsWith("S-")) {
                 String[] parts = sessionId.split("-");
@@ -164,11 +213,19 @@ public final class BeaconListener {
                 }
             }
 
+            // 合并同一 session 的已有字段（防止局域网包把云端拿到的 tunnelUrl 冲掉）
+            DiscoveredHost old = LIVE.get(sessionId);
+            if (old != null) {
+                if (tunnelUrl.isEmpty() && !old.tunnelUrl.isEmpty()) tunnelUrl = old.tunnelUrl;
+                if ((ip == null || ip.isEmpty()) && !old.ip.isEmpty()) ip = old.ip;
+            }
+
             DiscoveredHost dh = new DiscoveredHost(
-                    keyId, sessionId, host, os, ip, port, bootTs, System.currentTimeMillis());
-            // 以 sessionId 为键，若同 IP 重启换了新 sessionId 自动替换旧条目
+                    keyId, sessionId, host, os, ip, port, tunnelUrl, bootTs, System.currentTimeMillis());
+
+            // 同主机新 session 自动顶替旧条目
             for (Map.Entry<String, DiscoveredHost> e : LIVE.entrySet()) {
-                if (e.getValue().ip.equals(ip) && !e.getKey().equals(sessionId)) {
+                if (!e.getKey().equals(sessionId) && e.getValue().host.equals(host) && e.getValue().bootTs < bootTs) {
                     LIVE.remove(e.getKey());
                 }
             }

@@ -466,7 +466,10 @@ async function loadInfo() {
   try {
     const res = await fetch('/api/info?token=' + encodeURIComponent(TOKEN));
     const d = await res.json();
-    document.getElementById('waitKey').textContent = `KEY · ${d.key_id} · ${(d.ips && d.ips[0]) || '127.0.0.1'}:${d.port}`;
+    const lan = `${(d.ips && d.ips[0]) || '127.0.0.1'}:${d.port}`;
+    const tun = d.tunnel_url ? ' · 跨网反代就绪' : ' · 正在打通跨网反代...';
+    document.getElementById('waitKey').textContent = `KEY · ${d.key_id} · ${lan}${tun}`;
+    if (!d.tunnel_url) setTimeout(loadInfo, 2000);
   } catch (_) {}
 }
 

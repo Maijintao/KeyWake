@@ -1,11 +1,15 @@
 package identity
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -105,4 +109,51 @@ func SignHMAC(secret, message string) string {
 func (c *KeyConfig) VerifyToken(candidate string) bool {
 	expected := c.SessionToken()
 	return hmac.Equal([]byte(expected), []byte(strings.TrimSpace(candidate)))
+}
+
+// CloudTopic 派生全世界只有本钥匙与绑定 Pad 才知道的隐形公共信令频道名。
+func (c *KeyConfig) CloudTopic() string {
+	sum := sha256.Sum256([]byte("topic|" + c.KeyID + "|" + c.Secret))
+	return "kw-" + hex.EncodeToString(sum[:])[:28]
+}
+
+// EncryptSignal 使用由主密钥派生的 AES-256-GCM 密钥对信令明文做端到端加密，输出 Base64。
+func (c *KeyConfig) EncryptSignal(plain []byte) (string, error) {
+	key := sha256.Sum256([]byte("enc|" + c.Secret))
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	ct := gcm.Seal(nonce, nonce, plain, nil)
+	return base64.StdEncoding.EncodeToString(ct), nil
+}
+
+// DecryptSignal 解密并校验端到端 AES-256-GCM 密文。
+func (c *KeyConfig) DecryptSignal(b64 string) ([]byte, error) {
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64))
+	if err != nil {
+		return nil, err
+	}
+	key := sha256.Sum256([]byte("enc|" + c.Secret))
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	ns := gcm.NonceSize()
+	if len(raw) < ns+16 {
+		return nil, errors.New("ciphertext too short")
+	}
+	return gcm.Open(nil, raw[:ns], raw[ns:], nil)
 }

@@ -10,6 +10,8 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
 
 /**
  * 极限低延迟纯原生 RFC 6455 WebSocket 客户端：
@@ -26,6 +28,7 @@ public final class WsClient {
     private final String host;
     private final int port;
     private final String path;
+    private final boolean useTls;
     private final Listener listener;
     private final SecureRandom rng = new SecureRandom();
     private final Object writeLock = new Object();
@@ -35,19 +38,32 @@ public final class WsClient {
     private byte[] frameScratch = new byte[512 * 1024];
     private volatile boolean connected;
 
-    public WsClient(String host, int port, String path, Listener listener) {
+    public WsClient(String host, int port, String path, boolean useTls, Listener listener) {
         this.host = host;
         this.port = port;
         this.path = path;
+        this.useTls = useTls;
         this.listener = listener;
     }
 
-    public void connect() throws IOException {
-        socket = new Socket();
-        socket.setTcpNoDelay(true);
-        socket.setSendBufferSize(512 * 1024);
-        socket.setReceiveBufferSize(64 * 1024);
-        socket.connect(new InetSocketAddress(host, port), 3500);
+    public void connect(int timeoutMs) throws IOException {
+        if (useTls) {
+            Socket plain = new Socket();
+            plain.setTcpNoDelay(true);
+            plain.setSendBufferSize(512 * 1024);
+            plain.connect(new InetSocketAddress(host, port), timeoutMs);
+            SSLSocketFactory sf = (SSLSocketFactory) SSLSocketFactory.getDefault();
+            SSLSocket ssl = (SSLSocket) sf.createSocket(plain, host, port, true);
+            ssl.setTcpNoDelay(true);
+            ssl.startHandshake();
+            socket = ssl;
+        } else {
+            socket = new Socket();
+            socket.setTcpNoDelay(true);
+            socket.setSendBufferSize(512 * 1024);
+            socket.setReceiveBufferSize(64 * 1024);
+            socket.connect(new InetSocketAddress(host, port), timeoutMs);
+        }
         rawOut = socket.getOutputStream();
         DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 16384));
 
@@ -55,8 +71,9 @@ public final class WsClient {
         rng.nextBytes(keyBytes);
         String wsKey = Base64.encodeToString(keyBytes, Base64.NO_WRAP);
 
+        String hostHeader = (useTls && port == 443) ? host : (host + ":" + port);
         String req = "GET " + path + " HTTP/1.1\r\n"
-                + "Host: " + host + ":" + port + "\r\n"
+                + "Host: " + hostHeader + "\r\n"
                 + "Upgrade: websocket\r\n"
                 + "Connection: Upgrade\r\n"
                 + "Sec-WebSocket-Key: " + wsKey + "\r\n"
