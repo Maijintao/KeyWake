@@ -1,0 +1,118 @@
+package com.mai.keywake;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import org.json.JSONObject;
+
+/**
+ * KeyWake 身份钥匙管理：
+ * 首次启动自动加载与 U 盘同源铸造的预绑定密钥 (assets/default_key.json)，
+ * 用于对局域网 UDP 认主信标进行 HMAC-SHA256 验签与派生会话鉴权令牌。
+ */
+public final class KeyIdentity {
+
+    private static final String PREF = "keywake_identity_prefs";
+    public static final int DISCOVERY_PORT = 19730;
+    public static final int DEFAULT_SERVICE_PORT = 19731;
+
+    public final String keyId;
+    public final String secret;
+    public final int port;
+
+    public KeyIdentity(String keyId, String secret, int port) {
+        this.keyId = keyId;
+        this.secret = secret;
+        this.port = port > 0 ? port : DEFAULT_SERVICE_PORT;
+    }
+
+    public static KeyIdentity load(Context ctx) {
+        SharedPreferences sp = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE);
+        String id = sp.getString("key_id", "");
+        String sec = sp.getString("secret", "");
+        int port = sp.getInt("port", DEFAULT_SERVICE_PORT);
+        if (!id.isEmpty() && sec.length() >= 32) {
+            return new KeyIdentity(id, sec, port);
+        }
+        // 从预绑定 assets/default_key.json 导入与 U 盘一致的身份钥匙
+        try (InputStream is = ctx.getAssets().open("default_key.json");
+             BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = br.readLine()) != null) sb.append(line);
+            JSONObject obj = new JSONObject(sb.toString());
+            id = obj.optString("key_id", "");
+            sec = obj.optString("secret", "");
+            port = obj.optInt("port", DEFAULT_SERVICE_PORT);
+            if (!id.isEmpty() && sec.length() >= 32) {
+                save(ctx, id, sec, port);
+                return new KeyIdentity(id, sec, port);
+            }
+        } catch (Exception ignored) {
+        }
+        return new KeyIdentity("UNPAIRED", "", DEFAULT_SERVICE_PORT);
+    }
+
+    public static void save(Context ctx, String keyId, String secret, int port) {
+        ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+                .putString("key_id", keyId == null ? "" : keyId.trim())
+                .putString("secret", secret == null ? "" : secret.trim())
+                .putInt("port", port > 0 ? port : DEFAULT_SERVICE_PORT)
+                .apply();
+    }
+
+    public static boolean isAutoWake(Context ctx) {
+        return ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).getBoolean("auto_wake", true);
+    }
+
+    public static void setAutoWake(Context ctx, boolean enabled) {
+        ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+                .putBoolean("auto_wake", enabled)
+                .apply();
+    }
+
+    public boolean isValid() {
+        return !keyId.isEmpty() && secret.length() >= 32;
+    }
+
+    /** 派生与电脑端一致的会话鉴权令牌 */
+    public String sessionToken() {
+        return hmacSha256(secret, "session|" + keyId);
+    }
+
+    /** 校验电脑端 UDP 信标的 HMAC-SHA256 签名与时间窗口 */
+    public boolean verifyBeacon(String recvKeyId, long ts, int beaconPort, String sig) {
+        if (!isValid() || !keyId.equals(recvKeyId) || sig == null || sig.isEmpty()) return false;
+        long nowSec = System.currentTimeMillis() / 1000L;
+        if (Math.abs(nowSec - ts) > 300) return false;
+        String expected = hmacSha256(secret, recvKeyId + "|" + ts + "|" + beaconPort);
+        return constantTimeEquals(expected, sig);
+    }
+
+    private static String hmacSha256(String secret, String msg) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            byte[] out = mac.doFinal(msg.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(out.length * 2);
+            for (byte b : out) sb.append(String.format("%02x", b));
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static boolean constantTimeEquals(String a, String b) {
+        if (a == null || b == null || a.length() != b.length()) return false;
+        int diff = 0;
+        for (int i = 0; i < a.length(); i++) {
+            diff |= a.charAt(i) ^ b.charAt(i);
+        }
+        return diff == 0;
+    }
+}

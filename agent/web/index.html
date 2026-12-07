@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="mobile-web-app-capable" content="yes" />
+<title>KeyWake Console</title>
+<style>
+:root {
+  --bg: #0E0F12;
+  --panel: rgba(24, 25, 30, 0.92);
+  --card: #1F2026;
+  --red: #F21E18;
+  --text: #F2F2F5;
+  --muted: #8E909A;
+  --border: rgba(255,255,255,0.09);
+}
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; }
+html, body {
+  margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+  background: var(--bg); color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif;
+}
+#stage {
+  position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+  touch-action: none; background: #090A0C;
+}
+#screen {
+  max-width: 100%; max-height: 100%; object-fit: contain; display: block;
+  box-shadow: 0 0 40px rgba(0,0,0,0.65);
+}
+#laserLayer {
+  position: fixed; inset: 0; pointer-events: none; z-index: 5;
+}
+#hudTop {
+  position: fixed; top: 12px; left: 16px; right: 16px; z-index: 15;
+  display: flex; align-items: center; justify-content: space-between; pointer-events: none;
+}
+.badge {
+  pointer-events: auto; display: inline-flex; align-items: center; gap: 8px;
+  padding: 7px 14px; border-radius: 999px; background: var(--panel);
+  border: 1px solid var(--border); backdrop-filter: blur(14px);
+  font-size: 12px; letter-spacing: 0.06em; color: var(--text);
+}
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.dot.live { background: var(--red); box-shadow: 0 0 10px var(--red); }
+
+#dock {
+  position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); z-index: 20;
+  display: flex; align-items: center; gap: 8px; padding: 8px 12px;
+  border-radius: 999px; background: var(--panel); border: 1px solid var(--border);
+  backdrop-filter: blur(16px); box-shadow: 0 10px 30px rgba(0,0,0,0.45);
+  max-width: calc(100vw - 24px); overflow-x: auto;
+}
+.btn {
+  border: none; border-radius: 999px; padding: 9px 14px;
+  background: var(--card); color: var(--text); font-size: 13px; font-weight: 600;
+  cursor: pointer; white-space: nowrap; transition: transform 0.08s, background 0.15s;
+}
+.btn:active { transform: scale(0.95); }
+.btn.red { background: var(--red); color: #FFF; }
+.btn.active { background: var(--red); color: #FFF; }
+
+#drawer {
+  position: fixed; top: 0; right: 0; bottom: 0; width: min(440px, 90vw); z-index: 30;
+  background: #141519; border-left: 1px solid var(--border);
+  transform: translateX(102%); transition: transform 0.22s cubic-bezier(.2,.8,.2,1);
+  display: flex; flex-direction: column;
+}
+#drawer.open { transform: translateX(0); }
+.drawer-head {
+  padding: 16px 18px; display: flex; align-items: center; justify-content: space-between;
+  border-bottom: 1px solid var(--border);
+}
+.drawer-head h3 { margin: 0; font-size: 15px; letter-spacing: 0.08em; }
+.roots {
+  display: flex; gap: 6px; padding: 10px 14px; overflow-x: auto;
+  border-bottom: 1px solid var(--border);
+}
+.chip {
+  padding: 6px 11px; border-radius: 999px; background: var(--card);
+  color: var(--text); font-size: 12px; border: 1px solid var(--border);
+  cursor: pointer; white-space: nowrap;
+}
+.pathbar {
+  padding: 8px 16px; font-size: 11px; color: var(--muted);
+  word-break: break-all; border-bottom: 1px solid var(--border);
+  display: flex; justify-content: space-between; align-items: center; gap: 8px;
+}
+.upload-bar {
+  padding: 10px 14px; display: flex; gap: 8px; border-bottom: 1px solid var(--border);
+}
+.filelist { flex: 1; overflow-y: auto; padding: 8px 12px; }
+.fitem {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 11px 12px; border-radius: 12px; margin-bottom: 6px;
+  background: rgba(255,255,255,0.03); border: 1px solid transparent;
+}
+.fitem:active { background: rgba(255,255,255,0.08); }
+.fname { font-size: 13px; word-break: break-all; }
+.fmeta { font-size: 11px; color: var(--muted); margin-top: 2px; }
+.factions { display: flex; gap: 6px; flex-shrink: 0; }
+.mini-btn {
+  border: none; border-radius: 8px; padding: 6px 10px; font-size: 11.5px;
+  background: var(--card); color: var(--text); cursor: pointer;
+}
+.mini-btn.red { background: var(--red); color: #fff; }
+
+#toast {
+  position: fixed; top: 58px; left: 50%; transform: translateX(-50%); z-index: 50;
+  padding: 8px 16px; border-radius: 999px; background: rgba(242,30,24,0.92);
+  color: #fff; font-size: 12.5px; font-weight: 600; opacity: 0; pointer-events: none;
+  transition: opacity 0.2s;
+}
+#toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <img id="screen" alt="KeyWake Stream" draggable="false" />
+</div>
+<canvas id="laserLayer"></canvas>
+
+<div id="hudTop">
+  <div class="badge"><span id="stDot" class="dot"></span><span id="stText">KEYWAKE · 连接中</span></div>
+  <div class="badge" id="fpsBadge">-- FPS</div>
+</div>
+
+<div id="dock">
+  <button class="btn" onclick="sendKey('left')">◀ 上页</button>
+  <button class="btn red" onclick="sendKey('right')">下页 ▶</button>
+  <button class="btn" id="btnLaser" onclick="toggleLaser()">● 激光笔</button>
+  <button class="btn" onclick="sendKey('f5')">▶ 放映</button>
+  <button class="btn" onclick="sendKey('esc')">ESC</button>
+  <button class="btn" onclick="syncClip()">📋 剪贴板</button>
+  <button class="btn" onclick="openDrawer()">⇄ 文件传输</button>
+  <button class="btn" onclick="promptText()">⌨ 输入</button>
+</div>
+
+<aside id="drawer">
+  <div class="drawer-head">
+    <h3>● KEYWAKE FILES</h3>
+    <button class="mini-btn" onclick="closeDrawer()">关闭</button>
+  </div>
+  <div class="roots" id="rootsBar"></div>
+  <div class="upload-bar">
+    <input type="file" id="fileInput" multiple style="display:none" />
+    <button class="btn red" style="flex:1;padding:9px 10px" onclick="triggerUpload(true)">⬆ 传到电脑并打开</button>
+    <button class="btn" style="flex:1;padding:9px 10px" onclick="triggerUpload(false)">⬆ 仅传到当前目录</button>
+  </div>
+  <div class="pathbar">
+    <span id="curPath">/</span>
+    <button class="mini-btn" onclick="goParent()">上级</button>
+  </div>
+  <div class="filelist" id="fileList"></div>
+</aside>
+
+<div id="toast"></div>
+
+<script>
+const params = new URLSearchParams(location.search);
+const TOKEN = params.get('token') || localStorage.getItem('kw_token') || '';
+if (TOKEN) localStorage.setItem('kw_token', TOKEN);
+
+const imgEl = document.getElementById('screen');
+const stDot = document.getElementById('stDot');
+const stText = document.getElementById('stText');
+const fpsBadge = document.getElementById('fpsBadge');
+const laserCanvas = document.getElementById('laserLayer');
+const lctx = laserCanvas.getContext('2d');
+
+let ws = null;
+let lastBlobUrl = null;
+let frameCount = 0;
+let laserMode = false;
+let laserTrail = [];
+let curDir = '';
+let parentDir = '';
+let uploadAutoOpen = true;
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(window._tt);
+  window._tt = setTimeout(() => el.classList.remove('show'), 2000);
+}
+
+function resizeLaser() {
+  laserCanvas.width = window.innerWidth;
+  laserCanvas.height = window.innerHeight;
+}
+window.addEventListener('resize', resizeLaser);
+resizeLaser();
+
+setInterval(() => {
+  fpsBadge.textContent = frameCount + ' FPS';
+  frameCount = 0;
+}, 1000);
+
+function drawLaserLoop() {
+  lctx.clearRect(0, 0, laserCanvas.width, laserCanvas.height);
+  const now = performance.now();
+  laserTrail = laserTrail.filter(pt => now - pt.t < 900);
+  if (laserTrail.length > 1) {
+    lctx.lineCap = 'round';
+    lctx.lineJoin = 'round';
+    for (let i = 1; i < laserTrail.length; i++) {
+      const a = Math.max(0, 1 - (now - laserTrail[i].t) / 900);
+      lctx.strokeStyle = `rgba(242, 30, 24, ${a * 0.9})`;
+      lctx.lineWidth = 4.5 * a + 1.5;
+      lctx.beginPath();
+      lctx.moveTo(laserTrail[i-1].x, laserTrail[i-1].y);
+      lctx.lineTo(laserTrail[i].x, laserTrail[i].y);
+      lctx.stroke();
+    }
+    const last = laserTrail[laserTrail.length - 1];
+    lctx.fillStyle = '#F21E18';
+    lctx.shadowColor = '#F21E18';
+    lctx.shadowBlur = 16;
+    lctx.beginPath();
+    lctx.arc(last.x, last.y, 7, 0, Math.PI * 2);
+    lctx.fill();
+    lctx.shadowBlur = 0;
+  }
+  requestAnimationFrame(drawLaserLoop);
+}
+drawLaserLoop();
+
+function connectWS() {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const url = `${proto}://${location.host}/ws/control?token=${encodeURIComponent(TOKEN)}`;
+  ws = new WebSocket(url);
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => {
+    stDot.classList.add('live');
+    stText.textContent = 'KEYWAKE · 已接管';
+  };
+  ws.onclose = () => {
+    stDot.classList.remove('live');
+    stText.textContent = 'KEYWAKE · 重连中...';
+    setTimeout(connectWS, 1500);
+  };
+  ws.onmessage = (ev) => {
+    if (ev.data instanceof ArrayBuffer) {
+      const bytes = new Uint8Array(ev.data);
+      if (bytes.length > 6 && bytes[0] === 1) {
+        const blob = new Blob([bytes.subarray(6)], { type: 'image/jpeg' });
+        const nextUrl = URL.createObjectURL(blob);
+        imgEl.onload = () => {
+          if (lastBlobUrl) URL.revokeObjectURL(lastBlobUrl);
+          lastBlobUrl = nextUrl;
+        };
+        imgEl.src = nextUrl;
+        frameCount++;
+      }
+    }
+  };
+}
+connectWS();
+
+function sendEv(obj) {
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
+}
+function sendKey(k) {
+  sendEv({ type: 'key', key: k });
+}
+function toggleLaser() {
+  laserMode = !laserMode;
+  document.getElementById('btnLaser').classList.toggle('active', laserMode);
+  toast(laserMode ? '激光笔批注已开启' : '已切回精准触控');
+}
+
+function normCoords(clientX, clientY) {
+  const rect = imgEl.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return null;
+  const x = (clientX - rect.left) / rect.width;
+  const y = (clientY - rect.top) / rect.height;
+  return { x: Math.max(0, Math.min(1, x)), y: Math.max(0, Math.min(1, y)) };
+}
+
+let pointers = new Map();
+let downPt = null, downTime = 0, dragging = false, lastScrollY = 0;
+
+const stage = document.getElementById('stage');
+stage.addEventListener('pointerdown', (e) => {
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pointers.size === 2) {
+    const arr = [...pointers.values()];
+    lastScrollY = (arr[0].y + arr[1].y) * 0.5;
+    dragging = false;
+    return;
+  }
+  const nc = normCoords(e.clientX, e.clientY);
+  if (!nc) return;
+  if (laserMode) {
+    laserTrail.push({ x: e.clientX, y: e.clientY, t: performance.now() });
+    sendEv({ type: 'move', x: nc.x, y: nc.y });
+    return;
+  }
+  downPt = { x: e.clientX, y: e.clientY, nx: nc.x, ny: nc.y };
+  downTime = performance.now();
+  dragging = false;
+  sendEv({ type: 'move', x: nc.x, y: nc.y });
+});
+
+stage.addEventListener('pointermove', (e) => {
+  if (!pointers.has(e.pointerId)) return;
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pointers.size === 2) {
+    const arr = [...pointers.values()];
+    const midY = (arr[0].y + arr[1].y) * 0.5;
+    const dy = (midY - lastScrollY) / 14;
+    if (Math.abs(dy) >= 0.4) {
+      sendEv({ type: 'scroll', dy: dy, dx: 0 });
+      lastScrollY = midY;
+    }
+    return;
+  }
+  const nc = normCoords(e.clientX, e.clientY);
+  if (!nc) return;
+  if (laserMode) {
+    laserTrail.push({ x: e.clientX, y: e.clientY, t: performance.now() });
+    sendEv({ type: 'move', x: nc.x, y: nc.y });
+    return;
+  }
+  if (downPt && !dragging && Math.hypot(e.clientX - downPt.x, e.clientY - downPt.y) > 10) {
+    dragging = true;
+    sendEv({ type: 'down', x: downPt.nx, y: downPt.ny });
+  }
+  if (dragging) sendEv({ type: 'move', x: nc.x, y: nc.y });
+});
+
+stage.addEventListener('pointerup', (e) => {
+  pointers.delete(e.pointerId);
+  if (laserMode) return;
+  const nc = normCoords(e.clientX, e.clientY);
+  if (dragging && nc) {
+    sendEv({ type: 'up', x: nc.x, y: nc.y });
+  } else if (downPt && nc) {
+    const dt = performance.now() - downTime;
+    if (dt > 480) sendEv({ type: 'rclick', x: nc.x, y: nc.y });
+    else sendEv({ type: 'click', x: nc.x, y: nc.y });
+  }
+  downPt = null;
+  dragging = false;
+});
+
+async function apiFetch(url, opts = {}) {
+  opts.headers = Object.assign({ 'X-KeyWake-Token': TOKEN }, opts.headers || {});
+  return fetch(url, opts);
+}
+
+async function syncClip() {
+  try {
+    const res = await apiFetch('/api/clipboard');
+    const data = await res.json();
+    const text = prompt('电脑当前剪贴板（直接修改点确定可写回电脑）：', data.text || '');
+    if (text !== null) {
+      await apiFetch('/api/clipboard', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text })
+      });
+      toast('剪贴板已同步到电脑');
+    }
+  } catch (e) { toast('剪贴板同步失败'); }
+}
+
+function promptText() {
+  const txt = prompt('输入要发送到电脑的文字：');
+  if (txt) sendEv({ type: 'text', text: txt });
+}
+
+async function openDrawer() {
+  document.getElementById('drawer').classList.add('open');
+  const res = await apiFetch('/api/fs/roots');
+  const data = await res.json();
+  const bar = document.getElementById('rootsBar');
+  bar.innerHTML = '';
+  (data.roots || []).forEach(r => {
+    const b = document.createElement('button');
+    b.className = 'chip';
+    b.textContent = r.label;
+    b.onclick = () => loadDir(r.path);
+    bar.appendChild(b);
+  });
+  if (!curDir && data.roots && data.roots.length > 0) loadDir(data.roots[0].path);
+}
+function closeDrawer() { document.getElementById('drawer').classList.remove('open'); }
+function goParent() { if (parentDir) loadDir(parentDir); }
+
+function fmtSize(n) {
+  if (n < 1024) return n + ' B';
+  if (n < 1048576) return (n/1024).toFixed(1) + ' KB';
+  if (n < 1073741824) return (n/1048576).toFixed(1) + ' MB';
+  return (n/1073741824).toFixed(2) + ' GB';
+}
+
+async function loadDir(p) {
+  const res = await apiFetch('/api/fs/list?path=' + encodeURIComponent(p));
+  if (!res.ok) { toast('无法打开该目录'); return; }
+  const data = await res.json();
+  curDir = data.path;
+  parentDir = data.parent || '';
+  document.getElementById('curPath').textContent = curDir;
+  const list = document.getElementById('fileList');
+  list.innerHTML = '';
+  (data.items || []).forEach(it => {
+    const row = document.createElement('div');
+    row.className = 'fitem';
+    const left = document.createElement('div');
+    left.style.flex = '1';
+    left.innerHTML = `<div class="fname">${it.is_dir ? '📁 ' : '📄 '}${it.name}</div>` +
+      `<div class="fmeta">${it.is_dir ? '文件夹' : fmtSize(it.size)}</div>`;
+    if (it.is_dir) {
+      row.onclick = () => loadDir(it.path);
+      row.appendChild(left);
+    } else {
+      row.appendChild(left);
+      const act = document.createElement('div');
+      act.className = 'factions';
+      const bOpen = document.createElement('button');
+      bOpen.className = 'mini-btn';
+      bOpen.textContent = '电脑打开';
+      bOpen.onclick = async (e) => {
+        e.stopPropagation();
+        await apiFetch('/api/fs/open?path=' + encodeURIComponent(it.path), { method: 'POST' });
+        toast('已在电脑打开 ' + it.name);
+      };
+      const bDl = document.createElement('button');
+      bDl.className = 'mini-btn red';
+      bDl.textContent = '下载';
+      bDl.onclick = (e) => {
+        e.stopPropagation();
+        location.href = `/api/fs/download?path=${encodeURIComponent(it.path)}&token=${encodeURIComponent(TOKEN)}`;
+      };
+      act.appendChild(bOpen);
+      act.appendChild(bDl);
+      row.appendChild(act);
+    }
+    list.appendChild(row);
+  });
+}
+
+function triggerUpload(autoOpen) {
+  uploadAutoOpen = autoOpen;
+  const fi = document.getElementById('fileInput');
+  fi.value = '';
+  fi.click();
+}
+document.getElementById('fileInput').addEventListener('change', async (e) => {
+  const files = e.target.files;
+  if (!files || files.length === 0) return;
+  const fd = new FormData();
+  for (const f of files) fd.append('file', f, f.name);
+  toast('正在极速上传到电脑...');
+  const url = `/api/fs/upload?dir=${encodeURIComponent(curDir)}&open=${uploadAutoOpen ? '1' : '0'}`;
+  const res = await apiFetch(url, { method: 'POST', body: fd });
+  if (res.ok) {
+    toast(uploadAutoOpen ? '已传到电脑并打开！' : '上传完成');
+    if (curDir) loadDir(curDir);
+  } else {
+    toast('上传失败');
+  }
+});
+</script>
+</body>
+</html>

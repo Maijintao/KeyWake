@@ -1,0 +1,10 @@
+# 构建产物与本地运行密钥（不提交私密配对密钥到公开仓库）
+dist/
+build/
+*.exe
+*.apk
+.keywake/key.json
+android/assets/default_key.json
+android/build/
+android/debug.keystore
+.DS_Store
