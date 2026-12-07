@@ -1,6 +1,7 @@
 package com.mai.keywake;
 
 import android.util.Base64;
+import android.util.Log;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
@@ -72,8 +73,13 @@ public final class WsClient {
         String wsKey = Base64.encodeToString(keyBytes, Base64.NO_WRAP);
 
         String hostHeader = (useTls && port == 443) ? host : (host + ":" + port);
+        String scheme = useTls ? "https" : "http";
         String req = "GET " + path + " HTTP/1.1\r\n"
                 + "Host: " + hostHeader + "\r\n"
+                + "User-Agent: KeyWake/0.6\r\n"
+                + "Origin: " + scheme + "://" + hostHeader + "\r\n"
+                + "Pragma: no-cache\r\n"
+                + "Cache-Control: no-cache\r\n"
                 + "Upgrade: websocket\r\n"
                 + "Connection: Upgrade\r\n"
                 + "Sec-WebSocket-Key: " + wsKey + "\r\n"
@@ -83,9 +89,11 @@ public final class WsClient {
 
         String statusLine = readHttpLine(in);
         if (statusLine == null || !statusLine.contains("101")) {
+            Log.e("KeyWake", "WS handshake rejected [" + host + ":" + port + "] -> " + statusLine);
             close("handshake failed: " + statusLine);
-            throw new IOException("WebSocket handshake rejected: " + statusLine);
+            throw new IOException("WebSocket handshake rejected (" + host + "): " + statusLine);
         }
+        Log.i("KeyWake", "WS connected [" + (useTls ? "WSS" : "WS") + "://" + host + ":" + port + "]");
         String line;
         while ((line = readHttpLine(in)) != null && !line.isEmpty()) {
             // 跳过响应头

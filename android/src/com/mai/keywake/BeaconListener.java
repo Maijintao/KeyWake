@@ -33,18 +33,20 @@ public final class BeaconListener {
         public final String host;
         public final String os;
         public final String ip;
+        public final String ipsCsv;
         public final int port;
         public final String tunnelUrl;
         public final long bootTs;
         public final long seenAt;
 
         public DiscoveredHost(String keyId, String sessionId, String host, String os,
-                              String ip, int port, String tunnelUrl, long bootTs, long seenAt) {
+                              String ip, String ipsCsv, int port, String tunnelUrl, long bootTs, long seenAt) {
             this.keyId = keyId;
             this.sessionId = sessionId;
             this.host = host;
             this.os = os;
             this.ip = ip == null ? "" : ip;
+            this.ipsCsv = (ipsCsv == null || ipsCsv.isEmpty()) ? this.ip : ipsCsv;
             this.port = port;
             this.tunnelUrl = tunnelUrl == null ? "" : tunnelUrl;
             this.bootTs = bootTs;
@@ -193,17 +195,33 @@ public final class BeaconListener {
                 return;
             }
 
-            String ip = srcIp;
-            if (ip == null || ip.isEmpty()) {
-                JSONArray ips = obj.optJSONArray("ips");
-                if (ips != null && ips.length() > 0) ip = ips.optString(0, "");
+            List<String> ipList = new ArrayList<>();
+            if (srcIp != null && !srcIp.isEmpty()) {
+                ipList.add(srcIp);
             }
-            String tunnelUrl = obj.optString("tunnel_url", "").trim();
-            if ((ip == null || ip.isEmpty()) && tunnelUrl.isEmpty()) return;
+            JSONArray ips = obj.optJSONArray("ips");
+            if (ips != null) {
+                for (int i = 0; i < ips.length(); i++) {
+                    String s = ips.optString(i, "").trim();
+                    if (!s.isEmpty() && !ipList.contains(s)) {
+                        ipList.add(s);
+                    }
+                }
+            }
+            String ip = ipList.isEmpty() ? "" : ipList.get(0);
+            StringBuilder csv = new StringBuilder();
+            for (int i = 0; i < ipList.size(); i++) {
+                if (i > 0) csv.append(',');
+                csv.append(ipList.get(i));
+            }
+            String ipsCsv = csv.toString();
+
+            String tunnelUrl = sanitizeTunnelUrl(obj.optString("tunnel_url", ""));
+            if (ip.isEmpty() && tunnelUrl.isEmpty()) return;
 
             String host = obj.optString("host", "KeyWake-PC");
             String os = obj.optString("os", "unknown");
-            String sessionId = obj.optString("session_id", (ip != null ? ip : "") + ":" + port);
+            String sessionId = obj.optString("session_id", ip + ":" + port);
 
             long bootTs = ts;
             if (sessionId.startsWith("S-")) {
@@ -217,11 +235,12 @@ public final class BeaconListener {
             DiscoveredHost old = LIVE.get(sessionId);
             if (old != null) {
                 if (tunnelUrl.isEmpty() && !old.tunnelUrl.isEmpty()) tunnelUrl = old.tunnelUrl;
-                if ((ip == null || ip.isEmpty()) && !old.ip.isEmpty()) ip = old.ip;
+                if (ip.isEmpty() && !old.ip.isEmpty()) ip = old.ip;
+                if (ipsCsv.isEmpty() && !old.ipsCsv.isEmpty()) ipsCsv = old.ipsCsv;
             }
 
             DiscoveredHost dh = new DiscoveredHost(
-                    keyId, sessionId, host, os, ip, port, tunnelUrl, bootTs, System.currentTimeMillis());
+                    keyId, sessionId, host, os, ip, ipsCsv, port, tunnelUrl, bootTs, System.currentTimeMillis());
 
             // 同主机新 session 自动顶替旧条目
             for (Map.Entry<String, DiscoveredHost> e : LIVE.entrySet()) {
@@ -236,5 +255,19 @@ public final class BeaconListener {
             }
         } catch (Exception ignored) {
         }
+    }
+
+    /** 过滤非有效公网隧道地址（防御旧版误推 api.trycloudflare.com 等导致 405） */
+    private static String sanitizeTunnelUrl(String raw) {
+        if (raw == null) return "";
+        String u = raw.trim();
+        String low = u.toLowerCase();
+        if (!low.startsWith("https://")) return "";
+        if (low.contains("api.trycloudflare.com")
+                || low.contains("dashboard.pinggy.io")
+                || low.contains("admin.localhost.run")) {
+            return "";
+        }
+        return u;
     }
 }

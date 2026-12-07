@@ -447,7 +447,7 @@ func main() {
 func printBanner(cfg *identity.KeyConfig, keyPath string, created bool, localURL string) {
 	ips := discovery.LocalIPv4List()
 	fmt.Println("============================================================")
-	fmt.Println("  ● KEYWAKE v0.2 — Pad 60FPS H.264 硬编实时接管电脑大屏")
+	fmt.Println("  ● KEYWAKE v0.6 — Pad 60FPS H.264 跨网免配置接管电脑大屏")
 	fmt.Println("============================================================")
 	fmt.Printf("  钥匙 ID  : %s  (等待 %s 自动认主...)\n", cfg.KeyID, cfg.PadName)
 	fmt.Printf("  钥匙文件 : %s%s\n", keyPath, map[bool]string{true: " [已新铸造]", false: ""}[created])

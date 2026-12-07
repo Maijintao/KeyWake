@@ -102,7 +102,7 @@ public class MainActivity extends Activity {
         topBar.addView(redDot, dotLp);
 
         TextView title = new TextView(this);
-        title.setText("KEYWAKE  v0.5");
+        title.setText("KEYWAKE  v0.6");
         title.setTextColor(0xFFF2F2F5);
         title.setTextSize(22f);
         title.setLetterSpacing(0.14f);
@@ -153,7 +153,7 @@ public class MainActivity extends Activity {
             } else {
                 BeaconListener.DiscoveredHost latest = BeaconListener.getLatestHost();
                 if (latest != null) {
-                    requestCastPermission(latest.ip, latest.port, latest.tunnelUrl, latest.host, latest.sessionId);
+                    requestCastPermission(latest.ipsCsv, latest.port, latest.tunnelUrl, latest.host, latest.sessionId);
                 } else {
                     requestCastPermission("", KeyIdentity.DEFAULT_SERVICE_PORT, "", "", "");
                 }
@@ -445,9 +445,9 @@ public class MainActivity extends Activity {
             item.addView(info, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
             Button go = makePillBtn("握手投屏", true, v -> {
                 if (ScreenCastService.isRunning()) {
-                    switchCastTarget(h.ip, h.port, h.tunnelUrl, h.host, h.sessionId);
+                    switchCastTarget(h.ipsCsv, h.port, h.tunnelUrl, h.host, h.sessionId);
                 } else {
-                    requestCastPermission(h.ip, h.port, h.tunnelUrl, h.host, h.sessionId);
+                    requestCastPermission(h.ipsCsv, h.port, h.tunnelUrl, h.host, h.sessionId);
                 }
             });
             item.addView(go);

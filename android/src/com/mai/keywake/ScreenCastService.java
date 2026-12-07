@@ -79,6 +79,7 @@ public class ScreenCastService extends Service {
     private final Object pipelineLock = new Object();
 
     private String targetIp = "";
+    private String targetIpsCsv = "";
     private int targetPort = KeyIdentity.DEFAULT_SERVICE_PORT;
     private String targetTunnel = "";
     private String targetHost = "";
@@ -92,10 +93,10 @@ public class ScreenCastService extends Service {
         boolean newerSession = !host.sessionId.isEmpty()
                 && !host.sessionId.equals(sConnectedSessionId)
                 && !host.sessionId.equals(targetSessionId);
-        // 若当前未连上、刚刚拿到了跨网 tunnelUrl，或者检测到新插 U 盘的全新 session_id，立即自动连接/切换！
-        boolean tunnelJustArrived = needConnect && !host.tunnelUrl.isEmpty() && targetTunnel.isEmpty();
-        if ((needConnect || newerSession || tunnelJustArrived) && !connecting) {
-            connectToHost(host.ip, host.port, host.tunnelUrl, host.host, host.sessionId);
+        // 若当前未连上且拿到了新隧道（或原有隧道更新换了新域名），立刻自动连接/切换！
+        boolean tunnelUpdated = needConnect && !host.tunnelUrl.isEmpty() && !host.tunnelUrl.equals(targetTunnel);
+        if ((needConnect || newerSession || tunnelUpdated) && !connecting) {
+            connectToHost(host.ipsCsv, host.port, host.tunnelUrl, host.host, host.sessionId);
         }
     };
 
@@ -198,12 +199,12 @@ public class ScreenCastService extends Service {
                 BeaconListener.addListener(this, beaconCallback);
                 startHeartbeatLoop();
 
-                // 优先连最新插 U 盘的实时主机（支持内网或跨网云反代！）
+                // 优先连最新插 U 盘的实时主机（支持多网卡内网探测或跨网云反代！）
                 BeaconListener.DiscoveredHost latest = BeaconListener.getLatestHost();
                 if ((reqIp != null && !reqIp.isEmpty()) || (reqTun != null && !reqTun.isEmpty())) {
                     connectToHost(reqIp, reqPort, reqTun, reqHost, reqSid == null ? "" : reqSid);
                 } else if (latest != null) {
-                    connectToHost(latest.ip, latest.port, latest.tunnelUrl, latest.host, latest.sessionId);
+                    connectToHost(latest.ipsCsv, latest.port, latest.tunnelUrl, latest.host, latest.sessionId);
                 } else {
                     updateState("硬件编码就绪 · 插入 KeyWake U 盘即自动跨网握手...", "", reqPort, "", "");
                 }
@@ -215,10 +216,18 @@ public class ScreenCastService extends Service {
         return START_STICKY;
     }
 
-    private void connectToHost(String ip, int port, String tunnelUrl, String hostName, String sessionId) {
+    private void connectToHost(String ipsCsv, int port, String tunnelUrl, String hostName, String sessionId) {
         if (connecting) return;
         connecting = true;
-        targetIp = ip == null ? "" : ip;
+        targetIpsCsv = ipsCsv == null ? "" : ipsCsv.trim();
+        String firstIp = "";
+        if (!targetIpsCsv.isEmpty()) {
+            String[] arr = targetIpsCsv.split(",");
+            for (String s : arr) {
+                if (!s.trim().isEmpty()) { firstIp = s.trim(); break; }
+            }
+        }
+        targetIp = firstIp;
         targetPort = port;
         targetTunnel = tunnelUrl == null ? "" : tunnelUrl.trim();
         targetHost = (hostName == null || hostName.isEmpty()) ? targetIp : hostName;
@@ -286,17 +295,23 @@ public class ScreenCastService extends Service {
                     }
                 };
 
-                // 智能双模选路：先 550ms 测内网直连；若被校园网隔断则自动无缝切换跨网云反代 (WSS 443)！
+                // 智能双模选路：先依次快测所有候选内网 IP（每个 550ms）；全部被校园网隔断则自动无缝切换跨网云反代 (WSS 443)！
                 WsClient client = null;
                 boolean usedTunnel = false;
-                if (!targetIp.isEmpty()) {
-                    updateState("正在尝试内网直连 " + targetHost + " (" + targetIp + ")...", "", targetPort, targetHost, "");
-                    try {
-                        WsClient lanClient = new WsClient(targetIp, targetPort, path, false, wsListener);
-                        lanClient.connect(650);
-                        client = lanClient;
-                    } catch (Exception lanErr) {
-                        // 内网被校园网跨网段拦截，自动降级尝试免费跨网公网反代隧道
+                if (!targetIpsCsv.isEmpty()) {
+                    for (String cand : targetIpsCsv.split(",")) {
+                        String candIp = cand.trim();
+                        if (candIp.isEmpty()) continue;
+                        updateState("正在尝试内网直连 " + targetHost + " (" + candIp + ")...", "", targetPort, targetHost, "");
+                        try {
+                            WsClient lanClient = new WsClient(candIp, targetPort, path, false, wsListener);
+                            lanClient.connect(550);
+                            client = lanClient;
+                            targetIp = candIp;
+                            break;
+                        } catch (Exception lanErr) {
+                            // 此网卡 IP 被校园网隔离，继续尝试下一个网卡或跨网反代
+                        }
                     }
                 }
                 if (client == null && !targetTunnel.isEmpty()) {
@@ -304,7 +319,7 @@ public class ScreenCastService extends Service {
                     if (tunHost != null && !tunHost.isEmpty()) {
                         updateState("内网已隔离，正在切换跨网自动反代 → " + targetHost + "...", "", 443, targetHost, "");
                         WsClient tunClient = new WsClient(tunHost, 443, path, true, wsListener);
-                        tunClient.connect(5000);
+                        tunClient.connect(6000);
                         client = tunClient;
                         usedTunnel = true;
                     }
@@ -439,8 +454,8 @@ public class ScreenCastService extends Service {
             lastRawW = rawW;
             lastRawH = rawH;
 
-            int maxEdge = sViaTunnel ? 1920 : (sUltraMode ? 2560 : 1680);
-            int bitrate = sViaTunnel ? 6_000_000 : (sUltraMode ? 24_000_000 : 12_000_000);
+            int maxEdge = sViaTunnel ? 1600 : (sUltraMode ? 2560 : 1680);
+            int bitrate = sViaTunnel ? 3_500_000 : (sUltraMode ? 24_000_000 : 12_000_000);
             float scale = Math.min(1f, (float) maxEdge / Math.max(rawW, rawH));
             int encW = align16(Math.round(rawW * scale));
             int encH = align16(Math.round(rawH * scale));
@@ -615,7 +630,7 @@ public class ScreenCastService extends Service {
         PendingIntent pi = PendingIntent.getActivity(this, 1, openIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification notif = new Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("KeyWake v0.4 · 硬件投屏")
+                .setContentTitle("KeyWake v0.6 · 跨网硬件投屏")
                 .setContentText(text)
                 .setSmallIcon(android.R.drawable.ic_menu_share)
                 .setContentIntent(pi)
