@@ -1,8 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -11,7 +17,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -547,7 +552,7 @@ func main() {
 		_, _ = w.Write(raw)
 	}))
 
-	// 仅允许本机大屏页面访问的认主配对接口（用于生成离线绑定二维码 & 一键重置 U 盘钥匙重新绑定）
+	// 仅允许本机大屏页面访问的 6 位数字码认主配对服务（纯局域网 UDP 19734 + 跨网加密云信令双通道，5 分钟有效）
 	isLoopback := func(remoteAddr string) bool {
 		host, _, err := net.SplitHostPort(remoteAddr)
 		if err != nil {
@@ -557,41 +562,122 @@ func main() {
 		return ip != nil && ip.IsLoopback()
 	}
 
-	buildPairResp := func() map[string]any {
+	var pairMu sync.RWMutex
+	var activePairHash string
+	var activePairCipher string
+	var activePairExpire time.Time
+
+	pairEncrypt := func(code string, plain []byte) (string, error) {
+		k := sha256.Sum256([]byte("kw-pair-key|" + code))
+		blk, err := aes.NewCipher(k[:])
+		if err != nil {
+			return "", err
+		}
+		gcm, err := cipher.NewGCM(blk)
+		if err != nil {
+			return "", err
+		}
+		nonce := make([]byte, gcm.NonceSize())
+		if _, err := rand.Read(nonce); err != nil {
+			return "", err
+		}
+		ct := gcm.Seal(nonce, nonce, plain, nil)
+		return base64.StdEncoding.EncodeToString(ct), nil
+	}
+
+	pairTopicForCode := func(code string) string {
+		hourTag := time.Now().UTC().Format("2006010215")
+		sum := sha256.Sum256([]byte("kw-pair-topic|" + code + "|" + hourTag))
+		return "kwp-" + hex.EncodeToString(sum[:])[:24]
+	}
+
+	// 通道 A：局域网 UDP 19734 响应平板的 6 位码绑定请求（断外网 5ms 秒绑）
+	go func() {
+		pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 19734})
+		if err != nil {
+			return
+		}
+		go func() {
+			<-ctx.Done()
+			_ = pc.Close()
+		}()
+		buf := make([]byte, 1024)
+		for {
+			n, raddr, err := pc.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			msg := strings.TrimSpace(string(buf[:n]))
+			if !strings.HasPrefix(msg, "PAIR_REQ|") {
+				continue
+			}
+			reqHash := strings.TrimPrefix(msg, "PAIR_REQ|")
+			pairMu.RLock()
+			ok := activePairCipher != "" && time.Now().Before(activePairExpire) && reqHash == activePairHash
+			respCipher := activePairCipher
+			pairMu.RUnlock()
+			if ok {
+				_, _ = pc.WriteToUDP([]byte("PAIR_RESP|"+respCipher), raddr)
+			}
+		}
+	}()
+
+	issueNewPairCode := func() map[string]any {
+		var b [4]byte
+		_, _ = rand.Read(b[:])
+		num := binary.BigEndian.Uint32(b[:]) % 900000 + 100000
+		code := fmt.Sprintf("%06d", num)
+		hSum := sha256.Sum256([]byte("kw-pair-req|" + code))
+		reqHash := hex.EncodeToString(hSum[:12])
+
 		ips := discovery.LocalIPv4List()
-		ipsCsv := strings.Join(ips, ",")
-		tun := getTunnel()
-		q := url.Values{}
-		q.Set("id", cfg.KeyID)
-		q.Set("sec", cfg.Secret)
-		q.Set("port", fmt.Sprintf("%d", cfg.Port))
-		if ipsCsv != "" {
-			q.Set("ips", ipsCsv)
-		}
-		if hostName != "" {
-			q.Set("host", hostName)
-		}
-		if tun != "" {
-			q.Set("tun", tun)
-		}
-		pairURI := "keywake://pair?" + q.Encode()
-		return map[string]any{
+		payloadObj := map[string]any{
 			"key_id":     cfg.KeyID,
+			"secret":     cfg.Secret,
 			"port":       cfg.Port,
-			"ips":        ips,
-			"tunnel_url": tun,
-			"token":      cfg.SessionToken(),
-			"pair_uri":   pairURI,
+			"host":       hostName,
+			"ips":        strings.Join(ips, ","),
+			"tunnel_url": getTunnel(),
+			"ts":         time.Now().Unix(),
+		}
+		plain, _ := json.Marshal(payloadObj)
+		cipherB64, _ := pairEncrypt(code, plain)
+
+		pairMu.Lock()
+		activePairHash = reqHash
+		activePairCipher = cipherB64
+		activePairExpire = time.Now().Add(5 * time.Minute)
+		pairMu.Unlock()
+
+		// 通道 B：同步推送至 6 位码临时加密云频道（校园网跨子网/Windows 防火墙 100% 畅通）
+		topic := pairTopicForCode(code)
+		go func(tp, body string) {
+			hc := &http.Client{Timeout: 4 * time.Second}
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://ntfy.sh/"+tp, bytes.NewBufferString(body))
+			if err != nil {
+				return
+			}
+			req.Header.Set("Title", "kwp")
+			if resp, err := hc.Do(req); err == nil {
+				_ = resp.Body.Close()
+			}
+		}(topic, cipherB64)
+
+		log.Printf("[KeyWake] 已生成 6 位认主配对码: %s（5 分钟有效，局域网 UDP + 跨网加密双通道就绪）", code)
+		return map[string]any{
+			"code":   code,
+			"key_id": cfg.KeyID,
+			"token":  cfg.SessionToken(),
 		}
 	}
 
-	mux.HandleFunc("/api/pair/payload", auth(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/pair/code", auth(func(w http.ResponseWriter, r *http.Request) {
 		if !isLoopback(r.RemoteAddr) {
 			http.Error(w, "local only", http.StatusForbidden)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		_ = json.NewEncoder(w).Encode(buildPairResp())
+		_ = json.NewEncoder(w).Encode(issueNewPairCode())
 	}))
 
 	mux.HandleFunc("/api/pair/reset", auth(func(w http.ResponseWriter, r *http.Request) {
@@ -617,7 +703,7 @@ func main() {
 		}
 		log.Printf("[KeyWake] 已重新生成 U 盘身份钥匙并持久化至 %s: %s", keyPath, cfg.KeyID)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		_ = json.NewEncoder(w).Encode(buildPairResp())
+		_ = json.NewEncoder(w).Encode(issueNewPairCode())
 	}))
 
 	mux.HandleFunc("/api/info", auth(func(w http.ResponseWriter, r *http.Request) {

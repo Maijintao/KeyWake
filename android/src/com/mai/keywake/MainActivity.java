@@ -264,7 +264,7 @@ public class MainActivity extends Activity {
         });
         subRow.addView(qualityBtn, weightLp(4, 4));
         subRow.addView(makeGridBtn("直连 IP", v -> showManualIpDialog()), weightLp(4, 4));
-        subRow.addView(makeGridBtn("重新绑定", v -> showRebindMenuDialog()), weightLp(4, 0));
+        subRow.addView(makeGridBtn("新建连接", v -> showNewPairCodeDialog()), weightLp(4, 0));
 
         TextView listHeader = new TextView(this);
         listHeader.setText("ONLINE STAGE COMPUTERS");
@@ -725,24 +725,205 @@ public class MainActivity extends Activity {
                 .show();
     }
 
+    /** 新建连接 / 重新绑定：输入电脑大屏上的 6 位数字配对码（局域网 UDP 19734 + 跨网加密云信令双通道秒绑） */
+    private void showNewPairCodeDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(22), dp(14), dp(22), dp(4));
+
+        TextView tip = new TextView(this);
+        tip.setText("在电脑大屏点击「绑定 / 重新绑定平板」，输入显示的 6 位数字配对码即可完成与附近设备的永久绑定：");
+        tip.setTextColor(0xFFA1A1AA);
+        tip.setTextSize(12.5f);
+        tip.setLineSpacing(dp(3), 1f);
+        box.addView(tip);
+
+        EditText codeInput = new EditText(this);
+        codeInput.setHint("输入 6 位数字，如 482915");
+        codeInput.setSingleLine(true);
+        codeInput.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        codeInput.setTextSize(22f);
+        codeInput.setLetterSpacing(0.25f);
+        codeInput.setGravity(Gravity.CENTER);
+        codeInput.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        LinearLayout.LayoutParams etLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        etLp.topMargin = dp(12);
+        box.addView(codeInput, etLp);
+
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("新建连接 · 输入 6 位配对码")
+                .setView(box)
+                .setPositiveButton("立即绑定", (d, w) -> {
+                    String code = codeInput.getText().toString().replaceAll("\\D", "");
+                    if (code.length() != 6) {
+                        showInlineBanner("请输入完整的 6 位数字配对码", true);
+                        return;
+                    }
+                    executePairBy6DigitCode(code);
+                })
+                .setNeutralButton("更多方式", (d, w) -> showRebindMenuDialog())
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void executePairBy6DigitCode(String code) {
+        showInlineBanner("正在通过 6 位配对码 " + code + " 发现并绑定附近设备...", false);
+        new Thread(() -> {
+            String cipherB64 = fetchPairCipherDualChannel(code);
+            if (cipherB64 == null || cipherB64.isEmpty()) {
+                ui.post(() -> showInlineBanner("未找到配对码 " + code + " 对应的设备，请确认电脑大屏配对码仍在 5 分钟有效期内", true));
+                return;
+            }
+            String plainJson = decryptPairCipher(code, cipherB64);
+            if (plainJson == null || plainJson.isEmpty()) {
+                ui.post(() -> showInlineBanner("配对码解密校验失败，请刷新电脑配对码重试", true));
+                return;
+            }
+            try {
+                org.json.JSONObject obj = new org.json.JSONObject(plainJson);
+                String keyId = obj.optString("key_id", "").trim();
+                String secret = obj.optString("secret", "").trim();
+                int port = obj.optInt("port", KeyIdentity.DEFAULT_SERVICE_PORT);
+                String host = obj.optString("host", "").trim();
+                String ips = obj.optString("ips", "").trim();
+                String tun = obj.optString("tunnel_url", "").trim();
+                if (keyId.isEmpty() || secret.length() < 32) {
+                    ui.post(() -> showInlineBanner("收到的钥匙数据无效", true));
+                    return;
+                }
+                ui.post(() -> {
+                    if (ScreenCastService.isRunning()) {
+                        Intent stop = new Intent(this, ScreenCastService.class);
+                        stop.setAction(ScreenCastService.ACTION_STOP);
+                        startService(stop);
+                    }
+                    KeyIdentity.save(this, keyId, secret, port);
+                    BeaconListener.resetForNewKey(this);
+                    BeaconListener.injectPairedHost(keyId, host, ips, port, tun);
+                    renderHostList();
+                    refreshUI();
+                    showInlineBanner("绑定成功：" + (host.isEmpty() ? keyId : host) + " (" + keyId + ")，现在可直接投屏！", false);
+                });
+            } catch (Exception e) {
+                ui.post(() -> showInlineBanner("解析配对结果失败：" + e.getMessage(), true));
+            }
+        }, "KeyWake-PairByCode").start();
+    }
+
+    /** 并发双通道拉取 6 位配对码加密包：通道 A 纯局域网 UDP 19734（5ms），通道 B 跨网加密云信令（ntfy.sh） */
+    private String fetchPairCipherDualChannel(String code) {
+        final java.util.concurrent.atomic.AtomicReference<String> hit = new java.util.concurrent.atomic.AtomicReference<>(null);
+        final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+
+        // 通道 A：局域网 UDP 19734 广播请求
+        new Thread(() -> {
+            try (java.net.DatagramSocket ds = new java.net.DatagramSocket()) {
+                ds.setBroadcast(true);
+                ds.setSoTimeout(2200);
+                String reqHash = sha256Hex("kw-pair-req|" + code).substring(0, 24);
+                byte[] reqBytes = ("PAIR_REQ|" + reqHash).getBytes("UTF-8");
+                ds.send(new java.net.DatagramPacket(reqBytes, reqBytes.length,
+                        java.net.InetAddress.getByName("255.255.255.255"), 19734));
+                byte[] buf = new byte[4096];
+                java.net.DatagramPacket resp = new java.net.DatagramPacket(buf, buf.length);
+                ds.receive(resp);
+                String s = new String(resp.getData(), 0, resp.getLength(), "UTF-8").trim();
+                if (s.startsWith("PAIR_RESP|")) {
+                    if (hit.compareAndSet(null, s.substring("PAIR_RESP|".length()).trim())) {
+                        latch.countDown();
+                    }
+                }
+            } catch (Exception ignored) {}
+        }, "KeyWake-PairUdp").start();
+
+        // 通道 B：跨网加密云信令查询（兼容整点跨小时边界）
+        new Thread(() -> {
+            try {
+                java.text.SimpleDateFormat sdf = new java.text.SimpleDateFormat("yyyyMMddHH", java.util.Locale.US);
+                sdf.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
+                long nowMs = System.currentTimeMillis();
+                String[] hourTags = new String[]{
+                        sdf.format(new java.util.Date(nowMs)),
+                        sdf.format(new java.util.Date(nowMs - 3600_000L))
+                };
+                for (String hTag : hourTags) {
+                    if (hit.get() != null) return;
+                    String topic = "kwp-" + sha256Hex("kw-pair-topic|" + code + "|" + hTag).substring(0, 24);
+                    HttpURLConnection conn = null;
+                    try {
+                        conn = (HttpURLConnection) new URL("https://ntfy.sh/" + topic + "/json?since=6m&poll=1").openConnection();
+                        conn.setConnectTimeout(3500);
+                        conn.setReadTimeout(3500);
+                        if (conn.getResponseCode() == 200) {
+                            try (java.io.BufferedReader br = new java.io.BufferedReader(
+                                    new java.io.InputStreamReader(conn.getInputStream(), "UTF-8"))) {
+                                String line;
+                                String lastMsg = null;
+                                while ((line = br.readLine()) != null) {
+                                    if (line.trim().isEmpty()) continue;
+                                    try {
+                                        org.json.JSONObject ev = new org.json.JSONObject(line);
+                                        if ("message".equals(ev.optString("event", "")) && !ev.optString("message", "").isEmpty()) {
+                                            lastMsg = ev.optString("message", "").trim();
+                                        }
+                                    } catch (Exception ignored) {}
+                                }
+                                if (lastMsg != null && hit.compareAndSet(null, lastMsg)) {
+                                    latch.countDown();
+                                    return;
+                                }
+                            }
+                        }
+                    } catch (Exception ignored) {
+                    } finally {
+                        if (conn != null) conn.disconnect();
+                    }
+                }
+            } catch (Exception ignored) {}
+        }, "KeyWake-PairCloud").start();
+
+        try {
+            latch.await(4500L, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {}
+        return hit.get();
+    }
+
+    private static String decryptPairCipher(String code, String b64) {
+        try {
+            byte[] raw = android.util.Base64.decode(b64.trim(), android.util.Base64.DEFAULT);
+            if (raw.length < 28) return null;
+            byte[] keyBytes = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(("kw-pair-key|" + code).getBytes("UTF-8"));
+            javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+            javax.crypto.spec.GCMParameterSpec spec = new javax.crypto.spec.GCMParameterSpec(128, raw, 0, 12);
+            cipher.init(javax.crypto.Cipher.DECRYPT_MODE, new javax.crypto.spec.SecretKeySpec(keyBytes, "AES"), spec);
+            byte[] plain = cipher.doFinal(raw, 12, raw.length - 12);
+            return new String(plain, "UTF-8");
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static String sha256Hex(String text) throws Exception {
+        byte[] hash = java.security.MessageDigest.getInstance("SHA-256").digest(text.getBytes("UTF-8"));
+        StringBuilder sb = new StringBuilder(hash.length * 2);
+        for (byte b : hash) sb.append(String.format("%02x", b));
+        return sb.toString();
+    }
+
     private void showRebindMenuDialog() {
         final String[] items = {
-                "扫码绑定新 U 盘（推荐 · 用系统相机扫电脑大屏二维码）",
+                "输入 6 位数字配对码（推荐）",
                 "导入 U 盘 key.json 文件",
-                "粘贴配对链接 / 手动输入钥匙",
+                "手动输入 Key ID / Secret",
                 "解除当前绑定（清空本地钥匙）"
         };
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle("重新绑定 U 盘身份钥匙")
+                .setTitle("新建连接 / 重新绑定")
                 .setItems(items, (d, which) -> {
                     if (which == 0) {
-                        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                                .setTitle("扫码认主步骤")
-                                .setMessage("1. 在电脑端大屏等待页点击「绑定 / 重新绑定平板」显示二维码；\n\n"
-                                        + "2. 直接打开平板自带相机或系统「扫一扫」对准该二维码；\n\n"
-                                        + "3. 点击识别结果自动拉起 KeyWake，1 秒完成永久认主绑定并直连！")
-                                .setPositiveButton("我知道了", null)
-                                .show();
+                        showNewPairCodeDialog();
                     } else if (which == 1) {
                         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
                         i.addCategory(Intent.CATEGORY_OPENABLE);
@@ -753,7 +934,7 @@ public class MainActivity extends Activity {
                     } else if (which == 3) {
                         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                                 .setTitle("确认解除绑定？")
-                                .setMessage("将清空本机已绑定的 U 盘钥匙，清空后需重新扫码或导入 key.json 才能连接。")
+                                .setMessage("将清空本机已绑定的 U 盘钥匙，清空后点击「新建连接」输入 6 位配对码即可重新绑定。")
                                 .setPositiveButton("确认解绑", (dd, ww) -> {
                                     if (ScreenCastService.isRunning()) {
                                         Intent stop = new Intent(this, ScreenCastService.class);
@@ -764,7 +945,7 @@ public class MainActivity extends Activity {
                                     BeaconListener.resetForNewKey(this);
                                     renderHostList();
                                     refreshUI();
-                                    showInlineBanner("已解除当前 U 盘绑定，请扫码或导入新 key.json", false);
+                                    showInlineBanner("已解除当前绑定，点「新建连接」输入 6 位配对码即可绑定新设备", false);
                                 })
                                 .setNegativeButton("取消", null)
                                 .show();

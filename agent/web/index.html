@@ -142,21 +142,22 @@ html, body {
 }
 #pairModal.open { display: flex; }
 .pair-card {
-  width: 390px; max-width: calc(100vw - 32px); padding: 26px 24px;
-  border-radius: 16px; background: #0B0B0E; border: 1px solid #27272E;
+  width: 420px; max-width: calc(100vw - 32px); padding: 34px 28px;
+  border-radius: 16px; background: #08080A; border: 1px solid #24242B;
   text-align: center;
 }
-.pair-title { font-size: 16px; font-weight: 700; letter-spacing: 0.14em; color: #FAFAFA; margin: 0 0 6px 0; }
-.pair-sub { font-size: 12px; color: #71717A; line-height: 1.6; margin: 0 0 18px 0; }
-.qr-wrap {
-  display: inline-flex; padding: 14px; border-radius: 12px; background: #FFFFFF;
-  margin-bottom: 14px;
+.pair-title { font-size: 13px; font-weight: 600; letter-spacing: 0.24em; color: #71717A; margin: 0 0 18px 0; }
+.pair-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 56px; font-weight: 700; letter-spacing: 0.22em; text-indent: 0.22em;
+  color: #FFFFFF; padding: 14px 0 16px 0;
 }
+.pair-sub { font-size: 12.5px; color: #A1A1AA; line-height: 1.7; margin: 0 0 12px 0; }
 .pair-key {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 13px; color: #E4E4E7; letter-spacing: 0.12em; margin-bottom: 16px;
+  font-size: 11.5px; color: #52525B; letter-spacing: 0.14em; margin-bottom: 24px;
 }
-.pair-actions { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
+.pair-actions { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; }
 .btn.danger { background: #180E0F; color: #FCA5A5; border-color: #E52521; }
 </style>
 </head>
@@ -181,12 +182,12 @@ html, body {
 
 <div id="pairModal" onclick="if(event.target===this)closePairModal()">
   <div class="pair-card">
-    <div class="pair-title">KEYWAKE · 认主配对</div>
-    <div class="pair-sub">用新平板系统相机 / 扫一扫对准下方二维码<br/>3 秒完成 U 盘永久绑定并直连本机</div>
-    <div class="qr-wrap"><canvas id="pairQrCanvas" width="220" height="220"></canvas></div>
-    <div class="pair-key" id="pairKeyLabel">KEY · LOADING</div>
+    <div class="pair-title">PAIRING CODE</div>
+    <div class="pair-code" id="pairCodeDisplay">--- ---</div>
+    <div class="pair-sub">在平板 KeyWake 点击「新建连接 / 输码绑定」输入以上 6 位数字</div>
+    <div class="pair-key" id="pairKeyLabel">--</div>
     <div class="pair-actions">
-      <button class="btn red" onclick="copyPairUri()">复制配对链接</button>
+      <button class="btn red" onclick="refreshPairCode()">刷新配对码</button>
       <button class="btn danger" onclick="resetUsbKey()">重置 U 盘新钥匙</button>
       <button class="btn" onclick="closePairModal()">关闭</button>
     </div>
@@ -731,20 +732,28 @@ async function loadInbox() {
 loadInfo();
 connectViewWS();
 
-// ---- 离线 QR Code 编码器（纯原生零外网依赖，支持 Byte 模式 Version 1..10 纠错等级 L） ----
-let currentPairUri = '';
+// ---- 6 位数字配对码（局域网 UDP 19734 + 跨网加密云信令双通道，5 分钟有效） ----
+function formatCode6(code) {
+  const s = String(code || '').replace(/\D/g, '');
+  return s.length === 6 ? (s.slice(0, 3) + ' ' + s.slice(3)) : '--- ---';
+}
 
 async function openPairModal() {
   document.getElementById('pairModal').classList.add('open');
+  await refreshPairCode();
+}
+
+async function refreshPairCode() {
+  document.getElementById('pairCodeDisplay').textContent = '... ...';
   try {
-    const res = await fetch('/api/pair/payload?token=' + encodeURIComponent(TOKEN));
-    if (!res.ok) throw new Error('仅支持在本机大屏窗口查看配对二维码');
+    const res = await fetch('/api/pair/code?token=' + encodeURIComponent(TOKEN));
+    if (!res.ok) throw new Error('仅支持在本机大屏窗口查看配对码');
     const d = await res.json();
-    currentPairUri = d.pair_uri || '';
-    document.getElementById('pairKeyLabel').textContent = 'KEY · ' + (d.key_id || '--');
-    drawQrToCanvas(document.getElementById('pairQrCanvas'), currentPairUri);
+    document.getElementById('pairCodeDisplay').textContent = formatCode6(d.code);
+    document.getElementById('pairKeyLabel').textContent = 'KEY · ' + (d.key_id || '--') + ' · 5 分钟有效';
   } catch (e) {
-    toast(e.message || '获取配对信息失败');
+    document.getElementById('pairCodeDisplay').textContent = 'ERR';
+    toast(e.message || '获取配对码失败');
   }
 }
 
@@ -752,214 +761,22 @@ function closePairModal() {
   document.getElementById('pairModal').classList.remove('open');
 }
 
-async function copyPairUri() {
-  if (!currentPairUri) return;
-  try {
-    await navigator.clipboard.writeText(currentPairUri);
-    toast('已复制配对链接，可在平板「重新绑定」中直接粘贴');
-  } catch (_) {
-    prompt('复制下方配对链接到平板粘贴绑定：', currentPairUri);
-  }
-}
-
 async function resetUsbKey() {
-  if (!confirm('确认重新生成全新的 U 盘钥匙吗？\n生成后旧平板需重新扫码绑定，新钥匙将立即写入 U 盘 key.json。')) return;
+  if (!confirm('确认重新生成全新的 U 盘钥匙吗？\n生成后旧平板需输入新配对码重新绑定，新钥匙将立即写入 U 盘 key.json。')) return;
   try {
     const res = await fetch('/api/pair/reset?token=' + encodeURIComponent(TOKEN), { method: 'POST' });
     if (!res.ok) throw new Error('重置失败 HTTP ' + res.status);
     const d = await res.json();
     TOKEN = d.token || TOKEN;
-    currentPairUri = d.pair_uri || '';
     history.replaceState(null, '', '/?token=' + encodeURIComponent(TOKEN));
-    document.getElementById('pairKeyLabel').textContent = 'KEY · ' + (d.key_id || '--');
-    drawQrToCanvas(document.getElementById('pairQrCanvas'), currentPairUri);
+    document.getElementById('pairCodeDisplay').textContent = formatCode6(d.code);
+    document.getElementById('pairKeyLabel').textContent = 'KEY · ' + (d.key_id || '--') + ' · 5 分钟有效';
     loadInfo();
     if (ws) { try { ws.close(); } catch (_) {} }
-    toast('已生成新钥匙 ' + d.key_id + '，请用平板扫码完成绑定');
+    toast('已生成新钥匙 ' + d.key_id + '，请在平板输入 6 位配对码完成绑定');
   } catch (e) {
     toast('重置失败：' + e.message);
   }
-}
-
-function drawQrToCanvas(canvas, text) {
-  const ctx = canvas.getContext('2d');
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  if (!text) return;
-  const mat = encodeQrMatrix(text);
-  if (!mat) {
-    ctx.fillStyle = '#000';
-    ctx.font = '12px monospace';
-    ctx.fillText('URI too long', 20, 110);
-    return;
-  }
-  const n = mat.length;
-  const scale = Math.floor(canvas.width / (n + 4));
-  const offset = Math.floor((canvas.width - n * scale) / 2);
-  ctx.fillStyle = '#000000';
-  for (let r = 0; r < n; r++) {
-    for (let c = 0; c < n; c++) {
-      if (mat[r][c]) ctx.fillRect(offset + c * scale, offset + r * scale, scale, scale);
-    }
-  }
-}
-
-function encodeQrMatrix(text) {
-  const bytes = Array.from(new TextEncoder().encode(text));
-  // Version 1..10 (ECC Level L): [totalCodewords, ecPerBlock, numBlocks, alignmentCenters]
-  const VINFO = [
-    null,
-    [26, 7, 1, []],
-    [44, 10, 1, [6, 18]],
-    [70, 15, 1, [6, 22]],
-    [100, 20, 1, [6, 26]],
-    [134, 26, 1, [6, 30]],
-    [172, 18, 2, [6, 34]],
-    [196, 20, 2, [6, 22, 38]],
-    [242, 24, 2, [6, 24, 42]],
-    [292, 30, 2, [6, 26, 46]],
-    [346, 18, 4, [6, 28, 50]],
-  ];
-  let ver = 0;
-  for (let v = 1; v <= 10; v++) {
-    const dataCap = VINFO[v][0] - VINFO[v][1] * VINFO[v][2];
-    const hdrBytes = v >= 10 ? 3 : 2;
-    if (bytes.length + hdrBytes <= dataCap) { ver = v; break; }
-  }
-  if (!ver) return null;
-
-  const [totalCw, ecPerBlk, numBlks, alignPos] = VINFO[ver];
-  const dataCw = totalCw - ecPerBlk * numBlks;
-  const bits = [];
-  const pushBits = (val, len) => { for (let i = len - 1; i >= 0; i--) bits.push((val >>> i) & 1); };
-  pushBits(0b0100, 4); // Byte mode
-  pushBits(bytes.length, ver >= 10 ? 16 : 8);
-  for (const b of bytes) pushBits(b, 8);
-  for (let i = 0; i < 4 && bits.length < dataCw * 8; i++) bits.push(0);
-  while (bits.length % 8 !== 0) bits.push(0);
-  const data = [];
-  for (let i = 0; i < bits.length; i += 8) {
-    let b = 0;
-    for (let j = 0; j < 8; j++) b = (b << 1) | bits[i + j];
-    data.push(b);
-  }
-  for (let p = 0; data.length < dataCw; p++) data.push(p % 2 === 0 ? 0xEC : 0x11);
-
-  // GF(256) Reed-Solomon
-  const gfExp = new Uint8Array(512), gfLog = new Uint8Array(256);
-  let x = 1;
-  for (let i = 0; i < 255; i++) {
-    gfExp[i] = x; gfLog[x] = i;
-    x <<= 1; if (x & 0x100) x ^= 0x11D;
-  }
-  for (let i = 255; i < 512; i++) gfExp[i] = gfExp[i - 255];
-  const gfMul = (a, b) => (a === 0 || b === 0) ? 0 : gfExp[gfLog[a] + gfLog[b]];
-  let poly = [1];
-  for (let i = 0; i < ecPerBlk; i++) {
-    const next = new Array(poly.length + 1).fill(0);
-    for (let j = 0; j < poly.length; j++) {
-      next[j] ^= poly[j];
-      next[j + 1] ^= gfMul(poly[j], gfExp[i]);
-    }
-    poly = next;
-  }
-  const rsEncode = (msg) => {
-    const rem = new Uint8Array(ecPerBlk);
-    for (const b of msg) {
-      const f = b ^ rem[0];
-      for (let i = 0; i < ecPerBlk - 1; i++) rem[i] = rem[i + 1] ^ gfMul(poly[i + 1], f);
-      rem[ecPerBlk - 1] = gfMul(poly[ecPerBlk], f);
-    }
-    return Array.from(rem);
-  };
-
-  // Split blocks & interleave
-  const shortLen = Math.floor(dataCw / numBlks);
-  const numLong = dataCw % numBlks;
-  const numShort = numBlks - numLong;
-  const dBlocks = [], eBlocks = [];
-  let off = 0;
-  for (let i = 0; i < numBlks; i++) {
-    const blen = shortLen + (i >= numShort ? 1 : 0);
-    const blk = data.slice(off, off + blen);
-    off += blen;
-    dBlocks.push(blk);
-    eBlocks.push(rsEncode(blk));
-  }
-  const allCw = [];
-  for (let i = 0; i < shortLen + (numLong > 0 ? 1 : 0); i++) {
-    for (let b = 0; b < numBlks; b++) if (i < dBlocks[b].length) allCw.push(dBlocks[b][i]);
-  }
-  for (let i = 0; i < ecPerBlk; i++) {
-    for (let b = 0; b < numBlks; b++) allCw.push(eBlocks[b][i]);
-  }
-
-  const size = ver * 4 + 17;
-  const mat = Array.from({ length: size }, () => new Uint8Array(size));
-  const isFn = Array.from({ length: size }, () => new Uint8Array(size));
-  const setFn = (r, c, v) => { if (r >= 0 && r < size && c >= 0 && c < size) { mat[r][c] = v ? 1 : 0; isFn[r][c] = 1; } };
-  const drawFinder = (r0, c0) => {
-    for (let r = -1; r <= 7; r++) for (let c = -1; c <= 7; c++) {
-      const inside = r >= 0 && r <= 6 && c >= 0 && c <= 6;
-      const dark = inside && (r === 0 || r === 6 || c === 0 || c === 6 || (r >= 2 && r <= 4 && c >= 2 && c <= 4));
-      setFn(r0 + r, c0 + c, dark);
-    }
-  };
-  drawFinder(0, 0); drawFinder(0, size - 7); drawFinder(size - 7, 0);
-  for (let i = 8; i < size - 8; i++) { setFn(6, i, i % 2 === 0); setFn(i, 6, i % 2 === 0); }
-  for (const r0 of alignPos) for (const c0 of alignPos) {
-    if (isFn[r0][c0]) continue;
-    for (let r = -2; r <= 2; r++) for (let c = -2; c <= 2; c++) {
-      setFn(r0 + r, c0 + c, Math.max(Math.abs(r), Math.abs(c)) !== 1);
-    }
-  }
-  // Reserve format info & dark module
-  for (let i = 0; i < 9; i++) { setFn(8, i, 0); setFn(i, 8, 0); }
-  for (let i = 0; i < 8; i++) { setFn(8, size - 1 - i, 0); setFn(size - 1 - i, 8, 0); }
-  setFn(size - 8, 8, 1);
-  // Version info for ver >= 7
-  if (ver >= 7) {
-    let rem = ver;
-    for (let i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >>> 11) * 0x1F25);
-    const vbits = (ver << 12) | rem;
-    for (let i = 0; i < 18; i++) {
-      const bit = (vbits >>> i) & 1;
-      const a = size - 11 + (i % 3), b = Math.floor(i / 3);
-      setFn(a, b, bit); setFn(b, a, bit);
-    }
-  }
-
-  // Place data bits with mask 0 ((r + c) % 2 === 0)
-  let bitIdx = 0;
-  for (let col = size - 1; col >= 1; col -= 2) {
-    if (col === 6) col--;
-    const up = (((size - 1 - col) >> 1) & 1) === 0;
-    for (let i = 0; i < size; i++) {
-      const r = up ? (size - 1 - i) : i;
-      for (let dc = 0; dc < 2; dc++) {
-        const c = col - dc;
-        if (isFn[r][c]) continue;
-        let bit = 0;
-        if (bitIdx < allCw.length * 8) {
-          bit = (allCw[bitIdx >> 3] >>> (7 - (bitIdx & 7))) & 1;
-          bitIdx++;
-        }
-        if (((r + c) & 1) === 0) bit ^= 1;
-        mat[r][c] = bit;
-      }
-    }
-  }
-
-  // Write format info for ECC-L (01) + Mask 0 (000) -> 01000 -> 0x77C4
-  const fmtBits = 0x77C4;
-  for (let i = 0; i <= 5; i++) mat[i][8] = (fmtBits >>> i) & 1;
-  mat[7][8] = (fmtBits >>> 6) & 1;
-  mat[8][8] = (fmtBits >>> 7) & 1;
-  mat[8][7] = (fmtBits >>> 8) & 1;
-  for (let i = 9; i < 15; i++) mat[8][14 - i] = (fmtBits >>> i) & 1;
-  for (let i = 0; i < 8; i++) mat[8][size - 1 - i] = (fmtBits >>> i) & 1;
-  for (let i = 8; i < 15; i++) mat[size - 15 + i][8] = (fmtBits >>> i) & 1;
-  return mat;
 }
 </script>
 </body>
