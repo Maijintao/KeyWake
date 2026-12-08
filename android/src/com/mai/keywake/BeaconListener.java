@@ -179,12 +179,19 @@ public final class BeaconListener {
                 }
             }, "KeyWake-LanBeacon").start();
 
-            // 通道 2：跨网段 AES-256-GCM 隐形公共信令订阅线程（无视校园网跨网段隔离！）
-            new Thread(() -> cloudSubscribeLoop(appCtx), "KeyWake-CloudSignal").start();
+            // 通道 2：多节点跨网段 AES-256-GCM 隐形公共信令并发订阅（免疫 ntfy.sh 429 限流！）
+            String[] relays = new String[]{
+                    "https://ntfy.adminforge.de",
+                    "https://ntfy.envs.net",
+                    "https://ntfy.sh"
+            };
+            for (String relayBase : relays) {
+                new Thread(() -> cloudSubscribeLoop(appCtx, relayBase), "KeyWake-Cloud-" + relayBase).start();
+            }
         }
     }
 
-    private static void cloudSubscribeLoop(Context appCtx) {
+    private static void cloudSubscribeLoop(Context appCtx, String relayBase) {
         while (running) {
             HttpURLConnection conn = null;
             try {
@@ -193,7 +200,7 @@ public final class BeaconListener {
                     Thread.sleep(3000L);
                     continue;
                 }
-                String url = "https://ntfy.sh/" + id.cloudTopic() + "/json?since=25s";
+                String url = relayBase + "/" + id.cloudTopic() + "/json?since=25s";
                 conn = (HttpURLConnection) new URL(url).openConnection();
                 activeCloudConn = conn;
                 conn.setConnectTimeout(3500);

@@ -312,28 +312,35 @@ public class ScreenCastService extends Service {
                 } catch (Exception ignored) {}
             } catch (Exception ignored) {}
 
-            // 通道 B：并发推送至隐形加密云端信令 (ntfy.sh)，跨子网 / 严格防火墙兜底
+            // 通道 B：并发推送至多节点隐形加密云端信令（免疫 ntfy.sh 429 限流，跨子网 / 严格防火墙兜底）
             final String topic = id.cloudTopic();
-            new Thread(() -> {
-                HttpURLConnection conn = null;
-                try {
-                    URL url = new URL("https://ntfy.sh/" + topic);
-                    conn = (HttpURLConnection) url.openConnection();
-                    conn.setRequestMethod("POST");
-                    conn.setConnectTimeout(2600);
-                    conn.setReadTimeout(2600);
-                    conn.setDoOutput(true);
-                    conn.setRequestProperty("Title", "kw-rev");
-                    try (OutputStream os = conn.getOutputStream()) {
-                        os.write(rawBytes);
-                        os.flush();
+            final String[] relays = new String[]{
+                    "https://ntfy.adminforge.de",
+                    "https://ntfy.envs.net",
+                    "https://ntfy.sh"
+            };
+            for (String relayBase : relays) {
+                new Thread(() -> {
+                    HttpURLConnection conn = null;
+                    try {
+                        URL url = new URL(relayBase + "/" + topic);
+                        conn = (HttpURLConnection) url.openConnection();
+                        conn.setRequestMethod("POST");
+                        conn.setConnectTimeout(2600);
+                        conn.setReadTimeout(2600);
+                        conn.setDoOutput(true);
+                        conn.setRequestProperty("Title", "kw-rev");
+                        try (OutputStream os = conn.getOutputStream()) {
+                            os.write(rawBytes);
+                            os.flush();
+                        }
+                        conn.getResponseCode();
+                    } catch (Exception ignored) {
+                    } finally {
+                        if (conn != null) conn.disconnect();
                     }
-                    conn.getResponseCode();
-                } catch (Exception ignored) {
-                } finally {
-                    if (conn != null) conn.disconnect();
-                }
-            }, "KeyWake-RevCloudPush").start();
+                }, "KeyWake-RevCloudPush").start();
+            }
 
             return true;
         } catch (Exception e) {

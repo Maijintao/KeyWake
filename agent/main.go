@@ -649,19 +649,31 @@ func main() {
 		activePairExpire = time.Now().Add(5 * time.Minute)
 		pairMu.Unlock()
 
-		// 通道 B：同步推送至 6 位码临时加密云频道（校园网跨子网/Windows 防火墙 100% 畅通）
+		// 通道 B：并发推送至 3 个公共加密中继（彻底避免 ntfy.sh 单点 429 配额上限导致配对失败！）
 		topic := pairTopicForCode(code)
-		go func(tp, body string) {
-			hc := &http.Client{Timeout: 4 * time.Second}
-			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://ntfy.sh/"+tp, bytes.NewBufferString(body))
-			if err != nil {
-				return
-			}
-			req.Header.Set("Title", "kwp")
-			if resp, err := hc.Do(req); err == nil {
-				_ = resp.Body.Close()
-			}
-		}(topic, cipherB64)
+		pairRelays := []string{
+			"https://ntfy.adminforge.de",
+			"https://ntfy.envs.net",
+			"https://ntfy.sh",
+		}
+		for _, base := range pairRelays {
+			go func(relayBase, tp, body string) {
+				hc := &http.Client{Timeout: 4 * time.Second}
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, relayBase+"/"+tp, bytes.NewBufferString(body))
+				if err != nil {
+					return
+				}
+				req.Header.Set("Title", "kwp")
+				if resp, err := hc.Do(req); err == nil {
+					_ = resp.Body.Close()
+					if resp.StatusCode == http.StatusOK {
+						log.Printf("[KeyWake] 6 位配对码已发布至中继 [%s]", relayBase)
+					} else {
+						log.Printf("[KeyWake] 中继 [%s] 拒绝发布: HTTP %d", relayBase, resp.StatusCode)
+					}
+				}
+			}(base, topic, cipherB64)
+		}
 
 		log.Printf("[KeyWake] 已生成 6 位认主配对码: %s（5 分钟有效，局域网 UDP + 跨网加密双通道就绪）", code)
 		return map[string]any{

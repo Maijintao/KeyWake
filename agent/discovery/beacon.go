@@ -184,13 +184,20 @@ func StartBroadcaster(ctx context.Context, cfg *identity.KeyConfig, sessionID st
 	}
 }
 
-// StartCloudSignaler 通过免账号公共信令 (ntfy.sh) 定期推送 AES-256-GCM 端到端加密后的电脑最新地址与反代隧道，
-// 彻底穿透校园网 VLAN / 跨网段隔离；启动前 10 秒密集推送（0s/2s/5s），大幅缩短出差陌生电脑跨网发现耗时。
+// 公共加密信令多节点容灾列表（优先无共享 IP 每日 429 限流的公益节点，ntfy.sh 作兜底）
+var cloudRelayBases = []string{
+	"https://ntfy.adminforge.de",
+	"https://ntfy.envs.net",
+	"https://ntfy.sh",
+}
+
+// StartCloudSignaler 通过多节点免账号公共信令定期推送 AES-256-GCM 端到端加密后的电脑最新地址与反代隧道，
+// 彻底穿透校园网 VLAN / 跨网段隔离；自动规避 ntfy.sh 429 每日配额上限！
 func StartCloudSignaler(ctx context.Context, cfg *identity.KeyConfig, sessionID string, getTunnel func() string, trigger <-chan struct{}) {
 	client := &http.Client{Timeout: 4 * time.Second}
 
 	pushOnce := func() {
-		endpoint := "https://ntfy.sh/" + cfg.CloudTopic()
+		topic := cfg.CloudTopic()
 		b := buildBeacon(cfg, sessionID, getTunnel())
 		plain, err := json.Marshal(b)
 		if err != nil {
@@ -200,17 +207,22 @@ func StartCloudSignaler(ctx context.Context, cfg *identity.KeyConfig, sessionID 
 		if err != nil {
 			return
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewBufferString(cipherB64))
-		if err != nil {
-			return
+		for _, base := range cloudRelayBases {
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/"+topic, bytes.NewBufferString(cipherB64))
+			if err != nil {
+				continue
+			}
+			req.Header.Set("Title", "kw")
+			resp, err := client.Do(req)
+			if err != nil {
+				continue
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return
+			}
 		}
-		req.Header.Set("Title", "kw")
-		resp, err := client.Do(req)
-		if err != nil {
-			log.Printf("[KeyWake-Diag] 云信令推送失败 (ntfy.sh): %v", err)
-			return
-		}
-		_ = resp.Body.Close()
+		log.Printf("[KeyWake-Diag] 所有云信令中继推送均未成功")
 	}
 
 	go pushOnce()
@@ -328,47 +340,50 @@ func StartReverseListener(ctx context.Context, cfg *identity.KeyConfig, sessionI
 		}
 	}()
 
-	// 通道 B：隐形加密云端信令 (ntfy.sh)，跨 VLAN / 严格入站防火墙兜底
-	topic := cfg.CloudTopic()
-	endpoint := "https://ntfy.sh/" + topic + "/json?since=10s"
+	// 通道 B：多节点并发订阅隐形加密云端信令（免疫 ntfy.sh 429 限流，跨 VLAN / 严格防火墙兜底）
+	for _, base := range cloudRelayBases {
+		go func(relayBase string) {
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				endpoint := relayBase + "/" + cfg.CloudTopic() + "/json?since=10s"
+				req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+				if err != nil {
+					return
+				}
+				req.Header.Set("Accept", "application/x-ndjson")
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(2 * time.Second):
+						continue
+					}
+				}
 
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-		if err != nil {
-			return
-		}
-		req.Header.Set("Accept", "application/x-ndjson")
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(2 * time.Second):
-				continue
-			}
-		}
+				sc := bufio.NewScanner(resp.Body)
+				sc.Buffer(make([]byte, 64*1024), 256*1024)
+				for sc.Scan() {
+					var ev struct {
+						Event   string `json:"event"`
+						Message string `json:"message"`
+					}
+					if json.Unmarshal(sc.Bytes(), &ev) != nil || ev.Event != "message" || ev.Message == "" {
+						continue
+					}
+					handleCipher(ev.Message, relayBase)
+				}
+				_ = resp.Body.Close()
 
-		sc := bufio.NewScanner(resp.Body)
-		sc.Buffer(make([]byte, 64*1024), 256*1024)
-		for sc.Scan() {
-			var ev struct {
-				Event   string `json:"event"`
-				Message string `json:"message"`
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(2 * time.Second):
+				}
 			}
-			if json.Unmarshal(sc.Bytes(), &ev) != nil || ev.Event != "message" || ev.Message == "" {
-				continue
-			}
-			handleCipher(ev.Message, "加密云信令")
-		}
-		_ = resp.Body.Close()
-
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(2 * time.Second):
-		}
+		}(base)
 	}
+	<-ctx.Done()
 }

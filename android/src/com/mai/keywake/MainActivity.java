@@ -837,22 +837,27 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) {}
         }, "KeyWake-PairUdp").start();
 
-        // 通道 B：跨网加密云信令查询（兼容整点跨小时边界）
-        new Thread(() -> {
-            try {
-                java.text.SimpleDateFormat sdf = new java.text.SimpleDateFormat("yyyyMMddHH", java.util.Locale.US);
-                sdf.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
-                long nowMs = System.currentTimeMillis();
-                String[] hourTags = new String[]{
-                        sdf.format(new java.util.Date(nowMs)),
-                        sdf.format(new java.util.Date(nowMs - 3600_000L))
-                };
+        // 通道 B：并发查询 3 个跨网加密中继节点（彻底免疫 ntfy.sh 429 配额限流，兼容整点跨小时边界）
+        final String[] relays = new String[]{
+                "https://ntfy.adminforge.de",
+                "https://ntfy.envs.net",
+                "https://ntfy.sh"
+        };
+        java.text.SimpleDateFormat sdf = new java.text.SimpleDateFormat("yyyyMMddHH", java.util.Locale.US);
+        sdf.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
+        long nowMs = System.currentTimeMillis();
+        final String[] hourTags = new String[]{
+                sdf.format(new java.util.Date(nowMs)),
+                sdf.format(new java.util.Date(nowMs - 3600_000L))
+        };
+        for (String relayBase : relays) {
+            new Thread(() -> {
                 for (String hTag : hourTags) {
                     if (hit.get() != null) return;
-                    String topic = "kwp-" + sha256Hex("kw-pair-topic|" + code + "|" + hTag).substring(0, 24);
                     HttpURLConnection conn = null;
                     try {
-                        conn = (HttpURLConnection) new URL("https://ntfy.sh/" + topic + "/json?since=6m&poll=1").openConnection();
+                        String topic = "kwp-" + sha256Hex("kw-pair-topic|" + code + "|" + hTag).substring(0, 24);
+                        conn = (HttpURLConnection) new URL(relayBase + "/" + topic + "/json?since=6m&poll=1").openConnection();
                         conn.setConnectTimeout(3500);
                         conn.setReadTimeout(3500);
                         if (conn.getResponseCode() == 200) {
@@ -880,8 +885,8 @@ public class MainActivity extends Activity {
                         if (conn != null) conn.disconnect();
                     }
                 }
-            } catch (Exception ignored) {}
-        }, "KeyWake-PairCloud").start();
+            }, "KeyWake-PairCloud-" + relayBase).start();
+        }
 
         try {
             latch.await(4500L, java.util.concurrent.TimeUnit.MILLISECONDS);
