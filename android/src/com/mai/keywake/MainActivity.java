@@ -1,7 +1,7 @@
 package com.mai.keywake;
 
 import android.app.Activity;
-import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -9,6 +9,7 @@ import android.content.IntentFilter;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
@@ -19,6 +20,8 @@ import android.os.Looper;
 import android.provider.OpenableColumns;
 import android.view.Gravity;
 import android.view.View;
+import android.view.Window;
+import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -45,7 +48,7 @@ public class MainActivity extends Activity {
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private TextView keyIdText, statusText, inlineBanner;
-    private Button mainCastBtn, presenterBtn, sendFileBtn, qualityBtn;
+    private Button mainCastBtn, presenterBtn, unbindBtn, sendFileBtn, qualityBtn;
     private Button remoteFsBtn, remoteScaleBtn, remoteSharpBtn, remoteSyncBtn;
     private LinearLayout remotePanel, hostListContainer;
     private long lastSeenBannerSeq = 0L;
@@ -150,13 +153,33 @@ public class MainActivity extends Activity {
         card.setBackground(makeSurface(0xFF0C0C0F, 0xFF222227, 16));
         root.addView(card);
 
+        LinearLayout keyHeadRow = new LinearLayout(this);
+        keyHeadRow.setOrientation(LinearLayout.HORIZONTAL);
+        keyHeadRow.setGravity(Gravity.CENTER_VERTICAL);
+        card.addView(keyHeadRow, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
         TextView tag = new TextView(this);
         tag.setText("KEY IDENTITY");
         tag.setTextColor(0xFF71717A);
         tag.setTextSize(10.5f);
         tag.setLetterSpacing(0.18f);
         tag.setTypeface(Typeface.MONOSPACE);
-        card.addView(tag);
+        keyHeadRow.addView(tag, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        unbindBtn = new Button(this);
+        unbindBtn.setText("删除配对");
+        unbindBtn.setAllCaps(false);
+        unbindBtn.setTextSize(11f);
+        unbindBtn.setTextColor(0xFFA1A1AA);
+        unbindBtn.setBackground(makeSurface(0xFF141418, 0xFF27272E, 8));
+        unbindBtn.setPadding(dp(10), dp(5), dp(10), dp(5));
+        unbindBtn.setMinHeight(0);
+        unbindBtn.setMinimumHeight(0);
+        unbindBtn.setMinWidth(0);
+        unbindBtn.setMinimumWidth(0);
+        unbindBtn.setOnClickListener(v -> showUnbindConfirmDialog());
+        keyHeadRow.addView(unbindBtn);
 
         keyIdText = new TextView(this);
         keyIdText.setTextColor(0xFFFAFAFA);
@@ -590,6 +613,9 @@ public class MainActivity extends Activity {
         }
         KeyIdentity id = KeyIdentity.load(this);
         keyIdText.setText(id.isValid() ? id.keyId : "未绑定钥匙");
+        if (unbindBtn != null) {
+            unbindBtn.setVisibility(id.isValid() ? View.VISIBLE : View.GONE);
+        }
 
         boolean live = ScreenCastService.isRunning() && ScreenCastService.isHandshakeOk();
         if (qualityBtn != null) {
@@ -701,70 +727,248 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void showManualIpDialog() {
-        EditText input = new EditText(this);
-        input.setHint("输入电脑 IP，如：10.151.12.123");
-        input.setSingleLine(true);
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle("直连讲台电脑 IP")
-                .setView(input)
-                .setPositiveButton("连接投屏", (d, w) -> {
-                    String raw = input.getText().toString().trim();
-                    if (raw.isEmpty()) return;
-                    String ip = raw;
-                    int port = KeyIdentity.load(this).port;
-                    if (raw.contains(":")) {
-                        String[] parts = raw.split(":");
-                        ip = parts[0].trim();
-                        try { port = Integer.parseInt(parts[1].trim()); } catch (Exception ignored) {}
-                    }
-                    if (ScreenCastService.isRunning()) switchCastTarget(ip, port, "", ip, "MANUAL-" + ip);
-                    else preVerifyThenRequestCast(ip, port, "", ip, "MANUAL-" + ip);
-                })
-                .setNegativeButton("取消", null)
-                .show();
+    /** 构建统一的剧场级黑底白字自绘弹窗，彻底替代丑陋的安卓原生 AlertDialog */
+    private Dialog createCustomDarkDialog(LinearLayout body) {
+        Dialog dlg = new Dialog(this);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        body.setBackground(makeSurface(0xFF0A0A0D, 0xFF27272E, 16));
+        body.setPadding(dp(24), dp(24), dp(24), dp(22));
+        dlg.setContentView(body);
+        Window win = dlg.getWindow();
+        if (win != null) {
+            win.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            win.setDimAmount(0.76f);
+            int screenW = getResources().getDisplayMetrics().widthPixels;
+            int w = Math.min(screenW - dp(48), dp(420));
+            win.setLayout(w, WindowManager.LayoutParams.WRAP_CONTENT);
+        }
+        return dlg;
     }
 
-    /** 新建连接 / 重新绑定：输入电脑大屏上的 6 位数字配对码（局域网 UDP 19734 + 跨网加密云信令双通道秒绑） */
+    private EditText makeDarkInput(String hint, boolean centerBigNumber) {
+        EditText et = new EditText(this);
+        et.setHint(hint);
+        et.setHintTextColor(0xFF52525B);
+        et.setTextColor(0xFFFAFAFA);
+        et.setSingleLine(true);
+        et.setBackground(makeSurface(0xFF040406, 0xFF34343D, 11));
+        if (centerBigNumber) {
+            et.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+            et.setTextSize(26f);
+            et.setLetterSpacing(0.28f);
+            et.setGravity(Gravity.CENTER);
+            et.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+            et.setPadding(dp(14), dp(14), dp(14), dp(14));
+        } else {
+            et.setTextSize(13.5f);
+            et.setTypeface(Typeface.MONOSPACE);
+            et.setPadding(dp(14), dp(12), dp(14), dp(12));
+        }
+        return et;
+    }
+
+    private void showManualIpDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+
+        TextView kicker = new TextView(this);
+        kicker.setText("DIRECT CONNECT");
+        kicker.setTextColor(0xFF71717A);
+        kicker.setTextSize(10.5f);
+        kicker.setLetterSpacing(0.18f);
+        kicker.setTypeface(Typeface.MONOSPACE);
+        box.addView(kicker);
+
+        TextView title = new TextView(this);
+        title.setText("直连讲台电脑 IP");
+        title.setTextColor(0xFFFAFAFA);
+        title.setTextSize(18f);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        title.setPadding(0, dp(6), 0, dp(14));
+        box.addView(title);
+
+        EditText input = makeDarkInput("例如 10.151.22.50", false);
+        box.addView(input, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        Dialog dlg = createCustomDarkDialog(box);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        rLp.topMargin = dp(18);
+        box.addView(btnRow, rLp);
+
+        btnRow.addView(makeHeroBtn("取消", false, v -> dlg.dismiss()), weightLp(0, 5));
+        btnRow.addView(makeHeroBtn("连接投屏", true, v -> {
+            String raw = input.getText().toString().trim();
+            if (raw.isEmpty()) return;
+            dlg.dismiss();
+            String ip = raw;
+            int port = KeyIdentity.load(this).port;
+            if (raw.contains(":")) {
+                String[] parts = raw.split(":");
+                ip = parts[0].trim();
+                try { port = Integer.parseInt(parts[1].trim()); } catch (Exception ignored) {}
+            }
+            if (ScreenCastService.isRunning()) switchCastTarget(ip, port, "", ip, "MANUAL-" + ip);
+            else preVerifyThenRequestCast(ip, port, "", ip, "MANUAL-" + ip);
+        }), weightLp(5, 0));
+
+        dlg.show();
+    }
+
+    /** 自绘剧场风「新建连接」浮层：输入电脑大屏 6 位数字配对码完成永久绑定 */
     private void showNewPairCodeDialog() {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(22), dp(14), dp(22), dp(4));
+
+        TextView kicker = new TextView(this);
+        kicker.setText("NEW CONNECTION");
+        kicker.setTextColor(0xFF71717A);
+        kicker.setTextSize(10.5f);
+        kicker.setLetterSpacing(0.2f);
+        kicker.setTypeface(Typeface.MONOSPACE);
+        box.addView(kicker);
+
+        TextView title = new TextView(this);
+        title.setText("输入 6 位配对码");
+        title.setTextColor(0xFFFAFAFA);
+        title.setTextSize(20f);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        title.setPadding(0, dp(6), 0, dp(6));
+        box.addView(title);
 
         TextView tip = new TextView(this);
-        tip.setText("在电脑大屏点击「绑定 / 重新绑定平板」，输入显示的 6 位数字配对码即可完成与附近设备的永久绑定：");
-        tip.setTextColor(0xFFA1A1AA);
+        tip.setText("在电脑大屏点击「绑定 / 重新绑定平板」，输入显示的 6 位数字即可绑定附近设备");
+        tip.setTextColor(0xFF8E8E93);
         tip.setTextSize(12.5f);
         tip.setLineSpacing(dp(3), 1f);
+        tip.setPadding(0, 0, 0, dp(16));
         box.addView(tip);
 
-        EditText codeInput = new EditText(this);
-        codeInput.setHint("输入 6 位数字，如 482915");
-        codeInput.setSingleLine(true);
-        codeInput.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
-        codeInput.setTextSize(22f);
-        codeInput.setLetterSpacing(0.25f);
-        codeInput.setGravity(Gravity.CENTER);
-        codeInput.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        LinearLayout.LayoutParams etLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        etLp.topMargin = dp(12);
-        box.addView(codeInput, etLp);
+        EditText codeInput = makeDarkInput("000000", true);
+        box.addView(codeInput, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle("新建连接 · 输入 6 位配对码")
-                .setView(box)
-                .setPositiveButton("立即绑定", (d, w) -> {
-                    String code = codeInput.getText().toString().replaceAll("\\D", "");
-                    if (code.length() != 6) {
-                        showInlineBanner("请输入完整的 6 位数字配对码", true);
-                        return;
-                    }
-                    executePairBy6DigitCode(code);
-                })
-                .setNeutralButton("更多方式", (d, w) -> showRebindMenuDialog())
-                .setNegativeButton("取消", null)
-                .show();
+        Dialog dlg = createCustomDarkDialog(box);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        rLp.topMargin = dp(18);
+        box.addView(btnRow, rLp);
+
+        btnRow.addView(makeHeroBtn("取消", false, v -> dlg.dismiss()), weightLp(0, 5));
+        btnRow.addView(makeHeroBtn("立即绑定", true, v -> {
+            String code = codeInput.getText().toString().replaceAll("\\D", "");
+            if (code.length() != 6) {
+                showInlineBanner("请输入完整的 6 位数字配对码", true);
+                return;
+            }
+            dlg.dismiss();
+            executePairBy6DigitCode(code);
+        }), weightLp(5, 0));
+
+        // 底部弱提示备用方式（导入 key.json / 手动输密钥）
+        LinearLayout altRow = new LinearLayout(this);
+        altRow.setOrientation(LinearLayout.HORIZONTAL);
+        altRow.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        aLp.topMargin = dp(14);
+        box.addView(altRow, aLp);
+
+        TextView importLink = new TextView(this);
+        importLink.setText("导入 key.json");
+        importLink.setTextColor(0xFF71717A);
+        importLink.setTextSize(12f);
+        importLink.setPadding(dp(10), dp(4), dp(10), dp(4));
+        importLink.setOnClickListener(v -> {
+            dlg.dismiss();
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("*/*");
+            startActivityForResult(i, REQ_IMPORT_KEY);
+        });
+        altRow.addView(importLink);
+
+        TextView sep = new TextView(this);
+        sep.setText("·");
+        sep.setTextColor(0xFF3F3F46);
+        altRow.addView(sep);
+
+        TextView manualLink = new TextView(this);
+        manualLink.setText("手动输密钥");
+        manualLink.setTextColor(0xFF71717A);
+        manualLink.setTextSize(12f);
+        manualLink.setPadding(dp(10), dp(4), dp(10), dp(4));
+        manualLink.setOnClickListener(v -> {
+            dlg.dismiss();
+            showEditKeyDialog();
+        });
+        altRow.addView(manualLink);
+
+        dlg.show();
+    }
+
+    /** 自绘剧场风「删除 U 盘配对」确认浮层 */
+    private void showUnbindConfirmDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+
+        TextView kicker = new TextView(this);
+        kicker.setText("REMOVE PAIRING");
+        kicker.setTextColor(0xFF71717A);
+        kicker.setTextSize(10.5f);
+        kicker.setLetterSpacing(0.2f);
+        kicker.setTypeface(Typeface.MONOSPACE);
+        box.addView(kicker);
+
+        TextView title = new TextView(this);
+        title.setText("删除当前 U 盘配对？");
+        title.setTextColor(0xFFFAFAFA);
+        title.setTextSize(18.5f);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        title.setPadding(0, dp(6), 0, dp(8));
+        box.addView(title);
+
+        TextView desc = new TextView(this);
+        desc.setText("删除后本机将清空当前钥匙记录并断开在线列表；随时可点「新建连接」输入 6 位配对码重新绑定。");
+        desc.setTextColor(0xFF8E8E93);
+        desc.setTextSize(12.5f);
+        desc.setLineSpacing(dp(4), 1f);
+        box.addView(desc);
+
+        Dialog dlg = createCustomDarkDialog(box);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        rLp.topMargin = dp(20);
+        box.addView(btnRow, rLp);
+
+        btnRow.addView(makeHeroBtn("取消", false, v -> dlg.dismiss()), weightLp(0, 5));
+        Button delBtn = makeHeroBtn("确认删除", false, v -> {
+            dlg.dismiss();
+            if (ScreenCastService.isRunning()) {
+                Intent stop = new Intent(this, ScreenCastService.class);
+                stop.setAction(ScreenCastService.ACTION_STOP);
+                startService(stop);
+            }
+            KeyIdentity.clear(this);
+            BeaconListener.resetForNewKey(this);
+            renderHostList();
+            refreshUI();
+            showInlineBanner("已删除当前 U 盘配对，点「新建连接」输入 6 位配对码可绑定新设备", false);
+        });
+        styleDangerBtn(delBtn);
+        btnRow.addView(delBtn, weightLp(5, 0));
+
+        dlg.show();
     }
 
     private void executePairBy6DigitCode(String code) {
@@ -917,87 +1121,59 @@ public class MainActivity extends Activity {
         return sb.toString();
     }
 
-    private void showRebindMenuDialog() {
-        final String[] items = {
-                "输入 6 位数字配对码（推荐）",
-                "导入 U 盘 key.json 文件",
-                "手动输入 Key ID / Secret",
-                "解除当前绑定（清空本地钥匙）"
-        };
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle("新建连接 / 重新绑定")
-                .setItems(items, (d, which) -> {
-                    if (which == 0) {
-                        showNewPairCodeDialog();
-                    } else if (which == 1) {
-                        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-                        i.addCategory(Intent.CATEGORY_OPENABLE);
-                        i.setType("*/*");
-                        startActivityForResult(i, REQ_IMPORT_KEY);
-                    } else if (which == 2) {
-                        showEditKeyDialog();
-                    } else if (which == 3) {
-                        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                                .setTitle("确认解除绑定？")
-                                .setMessage("将清空本机已绑定的 U 盘钥匙，清空后点击「新建连接」输入 6 位配对码即可重新绑定。")
-                                .setPositiveButton("确认解绑", (dd, ww) -> {
-                                    if (ScreenCastService.isRunning()) {
-                                        Intent stop = new Intent(this, ScreenCastService.class);
-                                        stop.setAction(ScreenCastService.ACTION_STOP);
-                                        startService(stop);
-                                    }
-                                    KeyIdentity.clear(this);
-                                    BeaconListener.resetForNewKey(this);
-                                    renderHostList();
-                                    refreshUI();
-                                    showInlineBanner("已解除当前绑定，点「新建连接」输入 6 位配对码即可绑定新设备", false);
-                                })
-                                .setNegativeButton("取消", null)
-                                .show();
-                    }
-                })
-                .setNegativeButton("取消", null)
-                .show();
-    }
-
     private void showEditKeyDialog() {
         KeyIdentity cur = KeyIdentity.load(this);
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(20), dp(12), dp(20), dp(4));
 
-        EditText uriInput = new EditText(this);
-        uriInput.setHint("直接粘贴 keywake://pair?... 链接（优先）");
-        uriInput.setSingleLine(true);
-        box.addView(uriInput);
+        TextView kicker = new TextView(this);
+        kicker.setText("MANUAL KEY");
+        kicker.setTextColor(0xFF71717A);
+        kicker.setTextSize(10.5f);
+        kicker.setLetterSpacing(0.2f);
+        kicker.setTypeface(Typeface.MONOSPACE);
+        box.addView(kicker);
 
-        EditText idInput = new EditText(this);
-        idInput.setHint("或手动输入 Key ID");
+        TextView title = new TextView(this);
+        title.setText("手动配置身份钥匙");
+        title.setTextColor(0xFFFAFAFA);
+        title.setTextSize(18f);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        title.setPadding(0, dp(6), 0, dp(14));
+        box.addView(title);
+
+        EditText idInput = makeDarkInput("Key ID (例如 KW-XXXX-XXXX)", false);
         idInput.setText(cur.isValid() ? cur.keyId : "");
-        box.addView(idInput);
+        box.addView(idInput, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        EditText secInput = new EditText(this);
-        secInput.setHint("或手动输入 Secret");
+        EditText secInput = makeDarkInput("Secret (64 位密钥)", false);
         secInput.setText(cur.isValid() ? cur.secret : "");
-        box.addView(secInput);
+        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        sLp.topMargin = dp(10);
+        box.addView(secInput, sLp);
 
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle("粘贴配对链接或手动配置")
-                .setView(box)
-                .setPositiveButton("绑定保存", (d, w) -> {
-                    String rawUri = uriInput.getText().toString().trim();
-                    if (rawUri.startsWith("keywake://pair")) {
-                        applyPairUri(Uri.parse(rawUri));
-                        return;
-                    }
-                    KeyIdentity.save(this, idInput.getText().toString(), secInput.getText().toString(), cur.port);
-                    BeaconListener.resetForNewKey(this);
-                    renderHostList();
-                    refreshUI();
-                    showInlineBanner("已更新并重新绑定钥匙", false);
-                })
-                .setNegativeButton("取消", null)
-                .show();
+        Dialog dlg = createCustomDarkDialog(box);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        rLp.topMargin = dp(18);
+        box.addView(btnRow, rLp);
+
+        btnRow.addView(makeHeroBtn("取消", false, v -> dlg.dismiss()), weightLp(0, 5));
+        btnRow.addView(makeHeroBtn("保存绑定", true, v -> {
+            dlg.dismiss();
+            KeyIdentity.save(this, idInput.getText().toString(), secInput.getText().toString(), cur.port);
+            BeaconListener.resetForNewKey(this);
+            renderHostList();
+            refreshUI();
+            showInlineBanner("已更新并重新绑定钥匙", false);
+        }), weightLp(5, 0));
+
+        dlg.show();
     }
 
     private GradientDrawable makeSurface(int fillColor, int strokeColor, int radiusDp) {
