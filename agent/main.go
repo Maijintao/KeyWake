@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -31,13 +32,15 @@ import (
 
 // streamHub 管理 Pad 上行 H.264 硬件编码流与电脑全屏展示端（可多开）之间的零延迟转发。
 type streamHub struct {
-	mu           sync.RWMutex
-	padConn      *ws.Conn
-	viewers      map[*ws.Conn]bool
-	cachedConfig []byte // 最新 [0x10][w][h][SPS+PPS]
-	cachedKey    []byte // 最新 [0x11][flags][pts][IDR]
-	rxFrames     atomic.Int64
-	lastFps      atomic.Int64
+	mu            sync.RWMutex
+	padConn       *ws.Conn
+	viewers       map[*ws.Conn]bool
+	cachedConfig  []byte // 最新 [0x10][w][h][SPS+PPS]
+	cachedKey     []byte // 最新 [0x11][flags][pts][IDR]
+	presenterHTML []byte // 演讲者模式推送的原生 HTML 课件（纯内存零磁盘残留）
+	presenterRev  atomic.Int64
+	rxFrames      atomic.Int64
+	lastFps       atomic.Int64
 }
 
 func newStreamHub() *streamHub {
@@ -156,6 +159,19 @@ func (h *streamHub) notifyFileReceived(name string) {
 	for _, v := range viewers {
 		_ = v.WriteFrame(ws.OpText, raw)
 	}
+}
+
+func (h *streamHub) setPresenterHTML(raw []byte) int64 {
+	h.mu.Lock()
+	h.presenterHTML = append([]byte(nil), raw...)
+	h.mu.Unlock()
+	return h.presenterRev.Add(1)
+}
+
+func (h *streamHub) getPresenterHTML() []byte {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.presenterHTML
 }
 
 func (h *streamHub) broadcastViewerText(raw []byte) {
@@ -367,6 +383,18 @@ func main() {
 							"rx_fps":     hub.lastFps.Load(),
 						})
 						_ = conn.WriteFrame(ws.OpText, pong)
+					} else if typ == "presenter_html_push" {
+						htmlStr, _ := msg["html"].(string)
+						if htmlStr != "" {
+							rev := hub.setPresenterHTML([]byte(htmlStr))
+							openNotice, _ := json.Marshal(map[string]any{
+								"type": "remote_cmd",
+								"cmd":  "html_open",
+								"rev":  rev,
+							})
+							hub.broadcastViewerText(openNotice)
+							log.Printf("[KeyWake] 收到 Pad 演讲者原生 HTML 课件（%d KB, rev=%d），已交由电脑浏览器满血直渲！", len(htmlStr)/1024, rev)
+						}
 					} else if typ == "remote_cmd" {
 						cmdStr, _ := msg["cmd"].(string)
 						if cmdStr == "fullscreen" {
@@ -465,6 +493,91 @@ func main() {
 		_, _ = w.Write(web.IndexHTML)
 	})
 
+	// 演讲者模式原生 HTML 课件直渲接口（纯内存读写，拔盘零残留，浏览器 120Hz 原生渲染 GSAP 动画零卡顿！）
+	mux.HandleFunc("/api/presenter/html", auth(func(w http.ResponseWriter, r *http.Request) {
+		raw := hub.getPresenterHTML()
+		if len(raw) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(raw)
+	}))
+
+	// 仅允许本机大屏页面访问的认主配对接口（用于生成离线绑定二维码 & 一键重置 U 盘钥匙重新绑定）
+	isLoopback := func(remoteAddr string) bool {
+		host, _, err := net.SplitHostPort(remoteAddr)
+		if err != nil {
+			host = remoteAddr
+		}
+		ip := net.ParseIP(strings.Trim(host, "[]"))
+		return ip != nil && ip.IsLoopback()
+	}
+
+	buildPairResp := func() map[string]any {
+		ips := discovery.LocalIPv4List()
+		ipsCsv := strings.Join(ips, ",")
+		tun := getTunnel()
+		q := url.Values{}
+		q.Set("id", cfg.KeyID)
+		q.Set("sec", cfg.Secret)
+		q.Set("port", fmt.Sprintf("%d", cfg.Port))
+		if ipsCsv != "" {
+			q.Set("ips", ipsCsv)
+		}
+		if hostName != "" {
+			q.Set("host", hostName)
+		}
+		if tun != "" {
+			q.Set("tun", tun)
+		}
+		pairURI := "keywake://pair?" + q.Encode()
+		return map[string]any{
+			"key_id":     cfg.KeyID,
+			"port":       cfg.Port,
+			"ips":        ips,
+			"tunnel_url": tun,
+			"token":      cfg.SessionToken(),
+			"pair_uri":   pairURI,
+		}
+	}
+
+	mux.HandleFunc("/api/pair/payload", auth(func(w http.ResponseWriter, r *http.Request) {
+		if !isLoopback(r.RemoteAddr) {
+			http.Error(w, "local only", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(buildPairResp())
+	}))
+
+	mux.HandleFunc("/api/pair/reset", auth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || !isLoopback(r.RemoteAddr) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		fresh, err := identity.Generate(cfg.PadName)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		fresh.Port = cfg.Port
+		if err := identity.Save(keyPath, fresh); err != nil {
+			http.Error(w, "save key.json failed: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		cfg.KeyID = fresh.KeyID
+		cfg.Secret = fresh.Secret
+		select {
+		case signalTrigger <- struct{}{}:
+		default:
+		}
+		log.Printf("[KeyWake] 已重新生成 U 盘身份钥匙并持久化至 %s: %s", keyPath, cfg.KeyID)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(buildPairResp())
+	}))
+
 	mux.HandleFunc("/api/info", auth(func(w http.ResponseWriter, r *http.Request) {
 		host, _ := os.Hostname()
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -491,8 +604,7 @@ func main() {
 		handlePadSession(conn, r.RemoteAddr)
 	}))
 
-	// 电脑大屏观战页入口：零延迟转发 Pad 推上来的 H.264 硬件流 + 回传遥控状态给 Pad + 自动进全屏
-	var lastAutoFs atomic.Int64
+	// 电脑大屏观战页入口：零延迟转发 Pad 推上来的 H.264 硬件流 + 回传遥控状态给 Pad
 	mux.HandleFunc("/ws/view", auth(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := ws.Upgrade(w, r)
 		if err != nil {
@@ -513,12 +625,6 @@ func main() {
 					hub.requestPadKeyframe()
 				} else if strings.Contains(txt, "display_state") {
 					hub.sendPadText(payload)
-				} else if strings.Contains(txt, "auto_fullscreen") {
-					now := time.Now().Unix()
-					prev := lastAutoFs.Load()
-					if now-prev >= 4 && lastAutoFs.CompareAndSwap(prev, now) {
-						go capture.ToggleFullscreen()
-					}
 				}
 			}
 		}

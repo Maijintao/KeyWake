@@ -1,5 +1,5 @@
 @echo off
-title KeyWake v1.0
+title KeyWake v1.1
 taskkill /F /IM keywake-win-amd64.exe >nul 2>&1
 taskkill /F /IM cloudflared-win-amd64.exe >nul 2>&1
 set "EXE=%~dp0bin\keywake-win-amd64.exe"
@@ -11,4 +11,4 @@ if not exist "%EXE%" (
   exit /b 1
 )
 "%EXE%" -key "%KEY%" -usb "%~dp0.." -cf "%CF%"
-pause
+if errorlevel 1 pause

@@ -3,16 +3,16 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>KeyWake v0.9 · 2K/3K 无黑边全屏硬解</title>
+<title>KeyWake v1.1 · 2K/3K 全屏硬解与演讲者模式</title>
 <style>
 :root {
   --bg: #000000;
-  --panel: rgba(18, 19, 24, 0.86);
-  --card: #1F2129;
-  --red: #F21E18;
-  --text: #F2F2F5;
-  --muted: #8E909A;
-  --border: rgba(255,255,255,0.11);
+  --panel: rgba(12, 12, 15, 0.90);
+  --card: #16161B;
+  --red: #E52521;
+  --text: #FAFAFA;
+  --muted: #71717A;
+  --border: rgba(255,255,255,0.12);
 }
 * { box-sizing: border-box; user-select: none; }
 html, body {
@@ -35,37 +35,49 @@ html, body {
 .vcanvas.mode-cover { object-fit: cover; }
 .vcanvas.mode-fill { object-fit: fill; }
 
+#htmlStage {
+  position: fixed; inset: 0; width: 100vw; height: 100vh;
+  border: none; background: #000; z-index: 12; display: none;
+}
+#htmlStage.active { display: block; }
+#laserDot {
+  position: fixed; z-index: 22; pointer-events: none; display: none;
+  width: 22px; height: 22px; margin-left: -11px; margin-top: -11px;
+  border-radius: 50%; background: radial-gradient(circle, #ff2b24 0%, #ff2b24 45%, rgba(255,30,24,0.35) 70%, rgba(255,30,24,0) 100%);
+  box-shadow: 0 0 18px rgba(255, 30, 24, 0.9);
+}
+
 #waiting {
   position: fixed; inset: 0; z-index: 10; display: flex; flex-direction: column;
-  align-items: center; justify-content: center; background: #0B0C10;
-  transition: opacity 0.2s ease;
+  align-items: center; justify-content: center; background: #000000;
+  transition: opacity 0.25s ease;
 }
 #waiting.hidden { opacity: 0; pointer-events: none; }
-.radar {
-  width: 112px; height: 112px; border-radius: 50%; position: relative;
-  border: 1.5px solid rgba(242, 30, 24, 0.38); display: flex; align-items: center; justify-content: center;
-  margin-bottom: 28px;
+.wait-title {
+  font-size: 46px; font-weight: 600; letter-spacing: 0.36em; text-indent: 0.36em;
+  margin: 0; color: #FFFFFF;
 }
-.radar::before {
-  content: ""; position: absolute; inset: -18px; border-radius: 50%;
-  border: 1px solid rgba(242, 30, 24, 0.16); animation: pulse 2.2s infinite ease-out;
+.wait-divider {
+  width: 44px; height: 1px; background: rgba(255, 255, 255, 0.22);
+  margin: 26px 0 24px 0;
 }
-.radar-core {
-  width: 24px; height: 24px; border-radius: 50%; background: var(--red);
-  box-shadow: 0 0 28px rgba(242, 30, 24, 0.85);
-}
-@keyframes pulse {
-  0% { transform: scale(0.85); opacity: 0.9; }
-  100% { transform: scale(1.45); opacity: 0; }
-}
-.wait-title { font-size: 26px; font-weight: 700; letter-spacing: 0.22em; margin: 0 0 10px 0; }
 .wait-key {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 15px; color: var(--red); letter-spacing: 0.12em;
-  padding: 6px 16px; border-radius: 999px; background: rgba(242,30,24,0.12);
-  border: 1px solid rgba(242,30,24,0.3); margin-bottom: 16px;
+  font-size: 13.5px; color: #A1A1AA; letter-spacing: 0.16em;
+  margin: 0;
 }
-.wait-sub { font-size: 13.5px; color: var(--muted); text-align: center; line-height: 1.7; max-width: 500px; }
+.wait-actions {
+  margin-top: 44px; display: flex; gap: 12px;
+}
+.wait-btn {
+  border: 1px solid rgba(255, 255, 255, 0.22); border-radius: 8px;
+  padding: 9px 22px; background: transparent; color: #D4D4D8;
+  font-size: 12.5px; font-weight: 500; letter-spacing: 0.12em;
+  cursor: pointer; transition: all 0.18s ease;
+}
+.wait-btn:hover {
+  background: #FFFFFF; color: #000000; border-color: #FFFFFF;
+}
 
 #hud {
   position: fixed; top: 14px; left: 50%; transform: translateX(-50%); z-index: 25;
@@ -75,16 +87,16 @@ html, body {
   max-width: calc(100vw - 24px); overflow-x: auto;
 }
 #hud.idle { opacity: 0; pointer-events: none; }
-.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
-.dot.live { background: var(--red); box-shadow: 0 0 10px var(--red); }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: #52525B; flex-shrink: 0; }
+.dot.live { background: #FFFFFF; box-shadow: 0 0 8px rgba(255,255,255,0.65); }
 .stat { font-size: 12px; color: var(--text); letter-spacing: 0.04em; white-space: nowrap; }
 .stat.muted { color: var(--muted); }
 .btn {
-  border: none; border-radius: 999px; padding: 6px 12px; background: var(--card);
-  color: var(--text); font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap;
+  border: 1px solid #27272E; border-radius: 9px; padding: 6px 12px; background: var(--card);
+  color: #E4E4E7; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap;
 }
-.btn:hover { background: #2B2E39; }
-.btn.red, .btn.on { background: var(--red); color: #fff; }
+.btn:hover { background: #23232A; color: #FFFFFF; }
+.btn.red, .btn.on { background: #FAFAFA; color: #09090B; border-color: #FAFAFA; }
 
 #drawer {
   position: fixed; top: 0; right: 0; bottom: 0; width: 380px; z-index: 35;
@@ -112,6 +124,30 @@ html, body {
   pointer-events: none;
 }
 #toast.show { opacity: 1; }
+
+#pairModal {
+  position: fixed; inset: 0; z-index: 45; display: none;
+  align-items: center; justify-content: center;
+  background: rgba(0, 0, 0, 0.82); backdrop-filter: blur(12px);
+}
+#pairModal.open { display: flex; }
+.pair-card {
+  width: 390px; max-width: calc(100vw - 32px); padding: 26px 24px;
+  border-radius: 16px; background: #0B0B0E; border: 1px solid #27272E;
+  text-align: center;
+}
+.pair-title { font-size: 16px; font-weight: 700; letter-spacing: 0.14em; color: #FAFAFA; margin: 0 0 6px 0; }
+.pair-sub { font-size: 12px; color: #71717A; line-height: 1.6; margin: 0 0 18px 0; }
+.qr-wrap {
+  display: inline-flex; padding: 14px; border-radius: 12px; background: #FFFFFF;
+  margin-bottom: 14px;
+}
+.pair-key {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px; color: #E4E4E7; letter-spacing: 0.12em; margin-bottom: 16px;
+}
+.pair-actions { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
+.btn.danger { background: #180E0F; color: #FCA5A5; border-color: #E52521; }
 </style>
 </head>
 <body>
@@ -120,56 +156,49 @@ html, body {
   <canvas id="canvas2d" class="vcanvas mode-cover"></canvas>
   <canvas id="canvasGL" class="vcanvas mode-cover hidden"></canvas>
 </div>
+<iframe id="htmlStage" sandbox="allow-scripts allow-same-origin allow-forms allow-popups"></iframe>
+<div id="laserDot"></div>
 
 <div id="waiting">
-  <div class="radar"><div class="radar-core"></div></div>
   <h1 class="wait-title">KEYWAKE</h1>
-  <div class="wait-key" id="waitKey">KEY · LOADING</div>
-  <div class="wait-sub">
-    正在广播专属认主信标 · 原生 3K 60FPS VSync 无撕裂硬解就绪<br/>
-    全屏 / 比例 / 锐化 / 画质均可在 OPPO Pad Mini 上直接远程遥控。
+  <div class="wait-divider"></div>
+  <div class="wait-key" id="waitKey">--</div>
+  <div class="wait-actions">
+    <button class="wait-btn" onclick="openPairModal()">绑定 / 重新绑定平板</button>
   </div>
 </div>
 
-<div id="hud">
-  <span class="dot" id="stDot"></span>
-  <span class="stat" id="stText">WAITING</span>
-  <span class="stat muted" id="metaText">-- · -- FPS</span>
-  <button class="btn red" onclick="toggleFullscreen()">⛶ 全屏</button>
-  <button class="btn" id="btnScale" onclick="cycleScaleMode()">比例：零黑边铺满</button>
-  <button class="btn" id="btnSharp" onclick="toggleSharp()">✦ 超清锐化：关</button>
-  <button class="btn" onclick="requestSync()">↻ 刷新</button>
-  <button class="btn" onclick="toggleDrawer()">⇄ 文件</button>
-</div>
-
-<aside id="drawer">
-  <div class="d-head">
-    <span>● 已接收文件（电脑桌面）</span>
-    <button class="btn" onclick="toggleDrawer()">关闭</button>
+<div id="pairModal" onclick="if(event.target===this)closePairModal()">
+  <div class="pair-card">
+    <div class="pair-title">KEYWAKE · 认主配对</div>
+    <div class="pair-sub">用新平板系统相机 / 扫一扫对准下方二维码<br/>3 秒完成 U 盘永久绑定并直连本机</div>
+    <div class="qr-wrap"><canvas id="pairQrCanvas" width="220" height="220"></canvas></div>
+    <div class="pair-key" id="pairKeyLabel">KEY · LOADING</div>
+    <div class="pair-actions">
+      <button class="btn red" onclick="copyPairUri()">复制配对链接</button>
+      <button class="btn danger" onclick="resetUsbKey()">重置 U 盘新钥匙</button>
+      <button class="btn" onclick="closePairModal()">关闭</button>
+    </div>
   </div>
-  <div class="d-body" id="inboxList"></div>
-</aside>
+</div>
 
 <div id="toast"></div>
 
 <script>
 const params = new URLSearchParams(location.search);
-const TOKEN = params.get('token') || '';
+let TOKEN = params.get('token') || '';
 
 const canvas2d = document.getElementById('canvas2d');
 const canvasGL = document.getElementById('canvasGL');
 const waitingEl = document.getElementById('waiting');
-const hudEl = document.getElementById('hud');
-const stDot = document.getElementById('stDot');
-const stText = document.getElementById('stText');
-const metaText = document.getElementById('metaText');
 
 // ---- 双引擎 VSync 无撕裂渲染：2D 零拷贝原画（默认极速） + WebGL2 CAS 锐化（按需遥控） ----
 const ctx2d = canvas2d.getContext('2d', { alpha: false });
-let gl = null, glProg = null, glTex = null, uSharpLoc = null, uTexelLoc = null;
+let gl = null, glProg = null, glTex = null, uSharpLoc = null, uTexelLoc = null, uCropLoc = null;
 let sharpEnabled = false; // 默认极速零拷贝原画，杜绝 3K 纹理拷贝拖慢与撕裂；Pad 可一键开启 CAS 锐化
 let scaleMode = 1;        // 默认 1=cover(零黑边自延展铺满), 0=contain(完整满屏), 2=fill(全屏拉伸)
 let autoFullscreenDone = false;
+let cropState = { enabled: false, x: 0, y: 0, w: 1, h: 1, label: '' };
 
 function ensureWebGL() {
   if (gl) return true;
@@ -192,14 +221,16 @@ function ensureWebGL() {
   uniform sampler2D uTex;
   uniform vec2 uTexel;
   uniform float uSharp;
+  uniform vec4 uCropRect;
   in vec2 vUv;
   out vec4 fragColor;
   void main() {
-    vec3 c = texture(uTex, vUv).rgb;
-    vec3 n = texture(uTex, vUv + vec2(0.0, -uTexel.y)).rgb;
-    vec3 s = texture(uTex, vUv + vec2(0.0,  uTexel.y)).rgb;
-    vec3 w = texture(uTex, vUv + vec2(-uTexel.x, 0.0)).rgb;
-    vec3 e = texture(uTex, vUv + vec2( uTexel.x, 0.0)).rgb;
+    vec2 uv = uCropRect.xy + vUv * uCropRect.zw;
+    vec3 c = texture(uTex, uv).rgb;
+    vec3 n = texture(uTex, uv + vec2(0.0, -uTexel.y)).rgb;
+    vec3 s = texture(uTex, uv + vec2(0.0,  uTexel.y)).rgb;
+    vec3 w = texture(uTex, uv + vec2(-uTexel.x, 0.0)).rgb;
+    vec3 e = texture(uTex, uv + vec2( uTexel.x, 0.0)).rgb;
     vec3 mn = min(c, min(min(n, s), min(w, e)));
     vec3 mx = max(c, max(max(n, s), max(w, e)));
     vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(0.001)), 0.0, 1.0));
@@ -236,6 +267,7 @@ function ensureWebGL() {
 
   uSharpLoc = gl.getUniformLocation(glProg, 'uSharp');
   uTexelLoc = gl.getUniformLocation(glProg, 'uTexel');
+  uCropLoc = gl.getUniformLocation(glProg, 'uCropRect');
   return true;
 }
 
@@ -265,43 +297,46 @@ function flushPendingFrame() {
   curW = fw;
   curH = fh;
 
+  const cx = cropState.enabled ? Math.max(0, Math.min(0.95, cropState.x)) : 0;
+  const cy = cropState.enabled ? Math.max(0, Math.min(0.95, cropState.y)) : 0;
+  const cwNorm = cropState.enabled ? Math.max(0.05, Math.min(1 - cx, cropState.w)) : 1;
+  const chNorm = cropState.enabled ? Math.max(0.05, Math.min(1 - cy, cropState.h)) : 1;
+  const sx = Math.round(fw * cx);
+  const sy = Math.round(fh * cy);
+  const sw = Math.max(16, Math.round(fw * cwNorm));
+  const sh = Math.max(16, Math.round(fh * chNorm));
+
   if (sharpEnabled && ensureWebGL()) {
-    if (canvasGL.width !== fw || canvasGL.height !== fh) {
-      canvasGL.width = fw;
-      canvasGL.height = fh;
-      gl.viewport(0, 0, fw, fh);
+    if (canvasGL.width !== sw || canvasGL.height !== sh) {
+      canvasGL.width = sw;
+      canvasGL.height = sh;
+      gl.viewport(0, 0, sw, sh);
     }
     gl.bindTexture(gl.TEXTURE_2D, glTex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
     gl.uniform2f(uTexelLoc, 1.0 / fw, 1.0 / fh);
+    gl.uniform4f(uCropLoc, cx, cy, cwNorm, chNorm);
     gl.uniform1f(uSharpLoc, 0.85);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   } else {
-    if (canvas2d.width !== fw || canvas2d.height !== fh) {
-      canvas2d.width = fw;
-      canvas2d.height = fh;
+    if (canvas2d.width !== sw || canvas2d.height !== sh) {
+      canvas2d.width = sw;
+      canvas2d.height = sh;
     }
-    ctx2d.drawImage(frame, 0, 0, fw, fh);
+    if (cropState.enabled) {
+      ctx2d.drawImage(frame, sx, sy, sw, sh, 0, 0, sw, sh);
+    } else {
+      ctx2d.drawImage(frame, 0, 0, fw, fh);
+    }
   }
 
   frame.close();
   fpsCount++;
   if (!waitingEl.classList.contains('hidden')) {
     waitingEl.classList.add('hidden');
-    stDot.classList.add('live');
-    stText.textContent = 'LIVE · VSYNC';
-    wakeHud();
-    // 连上 Pad 收到第一帧画面后，自动进入无黑边真全屏！
     if (!autoFullscreenDone) {
       autoFullscreenDone = true;
-      if (!document.fullscreenElement) {
-        document.documentElement.requestFullscreen().catch(() => {
-          // 浏览器策略拦截无手势全屏时，通知 Go 服务端触发系统级 F11 / Ctrl+Cmd+F
-          if (ws && ws.readyState === 1) {
-            ws.send(JSON.stringify({ type: 'auto_fullscreen' }));
-          }
-        });
-      }
+      ensureAutoFullscreenOnce();
     }
   }
 }
@@ -330,18 +365,43 @@ function pushDisplayStateToPad() {
       type: 'display_state',
       sharp: sharpEnabled,
       scale: scaleMode,
-      fullscreen: !!document.fullscreenElement
+      fullscreen: !!document.fullscreenElement,
+      crop: cropState.enabled
     }));
   }
+}
+
+function setCrop(enabled, x, y, w, h, label, silent) {
+  cropState.enabled = !!enabled;
+  if (cropState.enabled) {
+    cropState.x = Math.max(0, Math.min(0.95, Number(x) || 0));
+    cropState.y = Math.max(0, Math.min(0.95, Number(y) || 0));
+    cropState.w = Math.max(0.05, Math.min(1 - cropState.x, Number(w) || 0.5));
+    cropState.h = Math.max(0.05, Math.min(1 - cropState.y, Number(h) || 1));
+    cropState.label = label || '自定义区';
+  } else {
+    cropState.x = 0; cropState.y = 0; cropState.w = 1; cropState.h = 1; cropState.label = '';
+  }
+  const b = document.getElementById('btnCrop');
+  if (b) {
+    b.style.display = cropState.enabled ? 'inline-block' : 'none';
+    b.textContent = cropState.enabled ? ('✂ 裁剪：' + cropState.label + '（点此恢复）') : '✂ 裁剪：关';
+    b.classList.toggle('on', cropState.enabled);
+  }
+  if (!silent) {
+    toast(cropState.enabled ? ('演讲者区域投屏：仅显示 ' + cropState.label) : '已恢复整屏显示');
+  }
+  requestSync();
+  pushDisplayStateToPad();
+}
+
+function resetCrop(silent) {
+  setCrop(false, 0, 0, 1, 1, '', silent);
 }
 
 function setSharp(enabled, silent) {
   sharpEnabled = !!enabled;
   applyCanvasVisibility();
-  const b = document.getElementById('btnSharp');
-  b.textContent = sharpEnabled ? '✦ 超清锐化：开' : '✦ 超清锐化：关';
-  b.classList.toggle('on', sharpEnabled);
-  if (!silent) toast(sharpEnabled ? '已开启 GPU CAS 超清锐化' : '已切回极速原画零拷贝渲染');
   requestSync();
   pushDisplayStateToPad();
 }
@@ -353,17 +413,6 @@ function toggleSharp() {
 function setScaleMode(mode, silent) {
   scaleMode = ((mode % 3) + 3) % 3;
   applyScaleClasses();
-  const b = document.getElementById('btnScale');
-  if (scaleMode === 0) {
-    b.textContent = '比例：完整满屏';
-    if (!silent) toast('等比拉满窗口（不裁切内容）');
-  } else if (scaleMode === 1) {
-    b.textContent = '比例：零黑边铺满';
-    if (!silent) toast('已铺满整个屏幕（零黑边）');
-  } else {
-    b.textContent = '比例：全屏拉伸';
-    if (!silent) toast('已全屏拉伸铺满');
-  }
   pushDisplayStateToPad();
 }
 
@@ -383,17 +432,14 @@ function toast(msg) {
   window._t = setTimeout(() => el.classList.remove('show'), 1800);
 }
 
-function wakeHud() {
-  hudEl.classList.remove('idle');
-  clearTimeout(idleTimer);
-  if (waitingEl.classList.contains('hidden')) {
-    idleTimer = setTimeout(() => hudEl.classList.add('idle'), 2000);
-  }
-}
-window.addEventListener('mousemove', wakeHud);
-window.addEventListener('click', wakeHud);
 document.getElementById('stage').addEventListener('dblclick', toggleFullscreen);
 document.addEventListener('fullscreenchange', pushDisplayStateToPad);
+
+// 仅使用浏览器幂等 API 尝试进入全屏（只进不退），彻底禁止自动触发系统 F11 / Ctrl+Cmd+F 翻转键！
+function ensureAutoFullscreenOnce() {
+  if (document.fullscreenElement) return;
+  document.documentElement.requestFullscreen().catch(() => {});
+}
 
 function toggleFullscreen() {
   if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
@@ -401,10 +447,6 @@ function toggleFullscreen() {
 }
 
 setInterval(() => {
-  if (curW > 0) {
-    const modeTag = sharpEnabled ? 'WebGL2 CAS' : 'GPU 原画';
-    metaText.textContent = `${curW}×${curH} · ${fpsCount} FPS · ${modeTag}`;
-  }
   fpsCount = 0;
 }, 1000);
 
@@ -472,8 +514,8 @@ function handleBinaryPacket(buf) {
     const ptsUs = view.getUint32(2, false) * 4294967296 + view.getUint32(6, false);
     const nal = bytes.subarray(10);
 
-    // 仅在极端严重积压(>6帧)时整段重置等下一个干净关键帧，绝对禁止单独丢弃中间 P 帧导致花屏撕裂！
-    if (decoder.decodeQueueSize > 6 && !isKey) {
+    // Windows 核显/浏览器解码队列超过 3 帧立即重置等下一个干净关键帧，严控端到端延迟不积压
+    if (decoder.decodeQueueSize > 3 && !isKey) {
       gotKeyframe = false;
       const now = Date.now();
       if (now - lastSyncReqAt > 500) {
@@ -519,7 +561,73 @@ function handleRemoteCmd(msg) {
   } else if (cmd === 'sync') {
     requestSync();
     toast('已响应 Pad 遥控：刷新画面');
+  } else if (cmd === 'crop') {
+    setCrop(!!msg.enabled, msg.x, msg.y, msg.w, msg.h, msg.label || '', false);
+  } else if (cmd === 'html_open') {
+    openNativeHtmlStage(msg.rev || Date.now());
+  } else if (cmd === 'html_close') {
+    closeNativeHtmlStage();
+  } else if (cmd === 'html_step') {
+    stepNativeHtmlStage((msg.dir || 1) > 0);
+  } else if (cmd === 'laser') {
+    updateLaserDot(msg.x, msg.y);
   }
+}
+
+const htmlStageEl = document.getElementById('htmlStage');
+const laserDotEl = document.getElementById('laserDot');
+
+function openNativeHtmlStage(rev) {
+  waitingEl.classList.add('hidden');
+  htmlStageEl.src = '/api/presenter/html?token=' + encodeURIComponent(TOKEN) + '&rev=' + encodeURIComponent(rev);
+  htmlStageEl.classList.add('active');
+  if (!autoFullscreenDone) {
+    autoFullscreenDone = true;
+    ensureAutoFullscreenOnce();
+  }
+}
+
+function closeNativeHtmlStage() {
+  htmlStageEl.classList.remove('active');
+  htmlStageEl.src = 'about:blank';
+  laserDotEl.style.display = 'none';
+}
+
+function stepNativeHtmlStage(next) {
+  try {
+    const win = htmlStageEl.contentWindow;
+    const doc = htmlStageEl.contentDocument;
+    if (!win) return;
+    const fn = next ? 'next' : 'prev';
+    if (win.Reveal && typeof win.Reveal[fn] === 'function') {
+      win.Reveal[fn]();
+      return;
+    }
+    if (typeof win.impress === 'function') {
+      const imp = win.impress();
+      if (imp && typeof imp[fn] === 'function') {
+        imp[fn]();
+        return;
+      }
+    }
+    const key = next ? 'ArrowRight' : 'ArrowLeft';
+    const keyCode = next ? 39 : 37;
+    const evInit = { key, code: key, keyCode, which: keyCode, bubbles: true, cancelable: true };
+    if (doc) doc.dispatchEvent(new KeyboardEvent('keydown', evInit));
+    win.dispatchEvent(new KeyboardEvent('keydown', evInit));
+  } catch (e) {
+    console.warn('html_step err:', e);
+  }
+}
+
+function updateLaserDot(nx, ny) {
+  if (typeof nx !== 'number' || typeof ny !== 'number' || nx < 0 || ny < 0) {
+    laserDotEl.style.display = 'none';
+    return;
+  }
+  laserDotEl.style.display = 'block';
+  laserDotEl.style.left = (nx * 100).toFixed(3) + 'vw';
+  laserDotEl.style.top = (ny * 100).toFixed(3) + 'vh';
 }
 
 function connectViewWS() {
@@ -531,8 +639,6 @@ function connectViewWS() {
     pushDisplayStateToPad();
   };
   ws.onclose = () => {
-    stDot.classList.remove('live');
-    stText.textContent = '重连中...';
     setTimeout(connectViewWS, 1000);
   };
   ws.onmessage = (ev) => {
@@ -543,13 +649,12 @@ function connectViewWS() {
         const msg = JSON.parse(ev.data);
         if (msg.type === 'pad_disconnected') {
           waitingEl.classList.remove('hidden');
-          stDot.classList.remove('live');
-          stText.textContent = 'WAITING';
           gotKeyframe = false;
           autoFullscreenDone = false;
+          resetCrop(true);
+          closeNativeHtmlStage();
         } else if (msg.type === 'file_received') {
           toast('收到来自 Pad 的文件：' + msg.name);
-          if (document.getElementById('drawer').classList.contains('open')) loadInbox();
         } else if (msg.type === 'remote_cmd') {
           handleRemoteCmd(msg);
         }
@@ -563,9 +668,8 @@ async function loadInfo() {
     const res = await fetch('/api/info?token=' + encodeURIComponent(TOKEN));
     const d = await res.json();
     const lan = `${(d.ips && d.ips[0]) || '127.0.0.1'}:${d.port}`;
-    const tun = d.tunnel_url ? ' · 跨网反代就绪' : ' · 正在打通跨网反代...';
-    document.getElementById('waitKey').textContent = `KEY · ${d.key_id} · ${lan}${tun}`;
-    if (!d.tunnel_url) setTimeout(loadInfo, 2000);
+    document.getElementById('waitKey').textContent = `${d.key_id}   ·   ${lan}`;
+    if (!d.tunnel_url) setTimeout(loadInfo, 3000);
   } catch (_) {}
 }
 
@@ -600,6 +704,237 @@ async function loadInbox() {
 
 loadInfo();
 connectViewWS();
+
+// ---- 离线 QR Code 编码器（纯原生零外网依赖，支持 Byte 模式 Version 1..10 纠错等级 L） ----
+let currentPairUri = '';
+
+async function openPairModal() {
+  document.getElementById('pairModal').classList.add('open');
+  try {
+    const res = await fetch('/api/pair/payload?token=' + encodeURIComponent(TOKEN));
+    if (!res.ok) throw new Error('仅支持在本机大屏窗口查看配对二维码');
+    const d = await res.json();
+    currentPairUri = d.pair_uri || '';
+    document.getElementById('pairKeyLabel').textContent = 'KEY · ' + (d.key_id || '--');
+    drawQrToCanvas(document.getElementById('pairQrCanvas'), currentPairUri);
+  } catch (e) {
+    toast(e.message || '获取配对信息失败');
+  }
+}
+
+function closePairModal() {
+  document.getElementById('pairModal').classList.remove('open');
+}
+
+async function copyPairUri() {
+  if (!currentPairUri) return;
+  try {
+    await navigator.clipboard.writeText(currentPairUri);
+    toast('已复制配对链接，可在平板「重新绑定」中直接粘贴');
+  } catch (_) {
+    prompt('复制下方配对链接到平板粘贴绑定：', currentPairUri);
+  }
+}
+
+async function resetUsbKey() {
+  if (!confirm('确认重新生成全新的 U 盘钥匙吗？\n生成后旧平板需重新扫码绑定，新钥匙将立即写入 U 盘 key.json。')) return;
+  try {
+    const res = await fetch('/api/pair/reset?token=' + encodeURIComponent(TOKEN), { method: 'POST' });
+    if (!res.ok) throw new Error('重置失败 HTTP ' + res.status);
+    const d = await res.json();
+    TOKEN = d.token || TOKEN;
+    currentPairUri = d.pair_uri || '';
+    history.replaceState(null, '', '/?token=' + encodeURIComponent(TOKEN));
+    document.getElementById('pairKeyLabel').textContent = 'KEY · ' + (d.key_id || '--');
+    drawQrToCanvas(document.getElementById('pairQrCanvas'), currentPairUri);
+    loadInfo();
+    if (ws) { try { ws.close(); } catch (_) {} }
+    toast('已生成新钥匙 ' + d.key_id + '，请用平板扫码完成绑定');
+  } catch (e) {
+    toast('重置失败：' + e.message);
+  }
+}
+
+function drawQrToCanvas(canvas, text) {
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  if (!text) return;
+  const mat = encodeQrMatrix(text);
+  if (!mat) {
+    ctx.fillStyle = '#000';
+    ctx.font = '12px monospace';
+    ctx.fillText('URI too long', 20, 110);
+    return;
+  }
+  const n = mat.length;
+  const scale = Math.floor(canvas.width / (n + 4));
+  const offset = Math.floor((canvas.width - n * scale) / 2);
+  ctx.fillStyle = '#000000';
+  for (let r = 0; r < n; r++) {
+    for (let c = 0; c < n; c++) {
+      if (mat[r][c]) ctx.fillRect(offset + c * scale, offset + r * scale, scale, scale);
+    }
+  }
+}
+
+function encodeQrMatrix(text) {
+  const bytes = Array.from(new TextEncoder().encode(text));
+  // Version 1..10 (ECC Level L): [totalCodewords, ecPerBlock, numBlocks, alignmentCenters]
+  const VINFO = [
+    null,
+    [26, 7, 1, []],
+    [44, 10, 1, [6, 18]],
+    [70, 15, 1, [6, 22]],
+    [100, 20, 1, [6, 26]],
+    [134, 26, 1, [6, 30]],
+    [172, 18, 2, [6, 34]],
+    [196, 20, 2, [6, 22, 38]],
+    [242, 24, 2, [6, 24, 42]],
+    [292, 30, 2, [6, 26, 46]],
+    [346, 18, 4, [6, 28, 50]],
+  ];
+  let ver = 0;
+  for (let v = 1; v <= 10; v++) {
+    const dataCap = VINFO[v][0] - VINFO[v][1] * VINFO[v][2];
+    const hdrBytes = v >= 10 ? 3 : 2;
+    if (bytes.length + hdrBytes <= dataCap) { ver = v; break; }
+  }
+  if (!ver) return null;
+
+  const [totalCw, ecPerBlk, numBlks, alignPos] = VINFO[ver];
+  const dataCw = totalCw - ecPerBlk * numBlks;
+  const bits = [];
+  const pushBits = (val, len) => { for (let i = len - 1; i >= 0; i--) bits.push((val >>> i) & 1); };
+  pushBits(0b0100, 4); // Byte mode
+  pushBits(bytes.length, ver >= 10 ? 16 : 8);
+  for (const b of bytes) pushBits(b, 8);
+  for (let i = 0; i < 4 && bits.length < dataCw * 8; i++) bits.push(0);
+  while (bits.length % 8 !== 0) bits.push(0);
+  const data = [];
+  for (let i = 0; i < bits.length; i += 8) {
+    let b = 0;
+    for (let j = 0; j < 8; j++) b = (b << 1) | bits[i + j];
+    data.push(b);
+  }
+  for (let p = 0; data.length < dataCw; p++) data.push(p % 2 === 0 ? 0xEC : 0x11);
+
+  // GF(256) Reed-Solomon
+  const gfExp = new Uint8Array(512), gfLog = new Uint8Array(256);
+  let x = 1;
+  for (let i = 0; i < 255; i++) {
+    gfExp[i] = x; gfLog[x] = i;
+    x <<= 1; if (x & 0x100) x ^= 0x11D;
+  }
+  for (let i = 255; i < 512; i++) gfExp[i] = gfExp[i - 255];
+  const gfMul = (a, b) => (a === 0 || b === 0) ? 0 : gfExp[gfLog[a] + gfLog[b]];
+  let poly = [1];
+  for (let i = 0; i < ecPerBlk; i++) {
+    const next = new Array(poly.length + 1).fill(0);
+    for (let j = 0; j < poly.length; j++) {
+      next[j] ^= poly[j];
+      next[j + 1] ^= gfMul(poly[j], gfExp[i]);
+    }
+    poly = next;
+  }
+  const rsEncode = (msg) => {
+    const rem = new Uint8Array(ecPerBlk);
+    for (const b of msg) {
+      const f = b ^ rem[0];
+      for (let i = 0; i < ecPerBlk - 1; i++) rem[i] = rem[i + 1] ^ gfMul(poly[i + 1], f);
+      rem[ecPerBlk - 1] = gfMul(poly[ecPerBlk], f);
+    }
+    return Array.from(rem);
+  };
+
+  // Split blocks & interleave
+  const shortLen = Math.floor(dataCw / numBlks);
+  const numLong = dataCw % numBlks;
+  const numShort = numBlks - numLong;
+  const dBlocks = [], eBlocks = [];
+  let off = 0;
+  for (let i = 0; i < numBlks; i++) {
+    const blen = shortLen + (i >= numShort ? 1 : 0);
+    const blk = data.slice(off, off + blen);
+    off += blen;
+    dBlocks.push(blk);
+    eBlocks.push(rsEncode(blk));
+  }
+  const allCw = [];
+  for (let i = 0; i < shortLen + (numLong > 0 ? 1 : 0); i++) {
+    for (let b = 0; b < numBlks; b++) if (i < dBlocks[b].length) allCw.push(dBlocks[b][i]);
+  }
+  for (let i = 0; i < ecPerBlk; i++) {
+    for (let b = 0; b < numBlks; b++) allCw.push(eBlocks[b][i]);
+  }
+
+  const size = ver * 4 + 17;
+  const mat = Array.from({ length: size }, () => new Uint8Array(size));
+  const isFn = Array.from({ length: size }, () => new Uint8Array(size));
+  const setFn = (r, c, v) => { if (r >= 0 && r < size && c >= 0 && c < size) { mat[r][c] = v ? 1 : 0; isFn[r][c] = 1; } };
+  const drawFinder = (r0, c0) => {
+    for (let r = -1; r <= 7; r++) for (let c = -1; c <= 7; c++) {
+      const inside = r >= 0 && r <= 6 && c >= 0 && c <= 6;
+      const dark = inside && (r === 0 || r === 6 || c === 0 || c === 6 || (r >= 2 && r <= 4 && c >= 2 && c <= 4));
+      setFn(r0 + r, c0 + c, dark);
+    }
+  };
+  drawFinder(0, 0); drawFinder(0, size - 7); drawFinder(size - 7, 0);
+  for (let i = 8; i < size - 8; i++) { setFn(6, i, i % 2 === 0); setFn(i, 6, i % 2 === 0); }
+  for (const r0 of alignPos) for (const c0 of alignPos) {
+    if (isFn[r0][c0]) continue;
+    for (let r = -2; r <= 2; r++) for (let c = -2; c <= 2; c++) {
+      setFn(r0 + r, c0 + c, Math.max(Math.abs(r), Math.abs(c)) !== 1);
+    }
+  }
+  // Reserve format info & dark module
+  for (let i = 0; i < 9; i++) { setFn(8, i, 0); setFn(i, 8, 0); }
+  for (let i = 0; i < 8; i++) { setFn(8, size - 1 - i, 0); setFn(size - 1 - i, 8, 0); }
+  setFn(size - 8, 8, 1);
+  // Version info for ver >= 7
+  if (ver >= 7) {
+    let rem = ver;
+    for (let i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >>> 11) * 0x1F25);
+    const vbits = (ver << 12) | rem;
+    for (let i = 0; i < 18; i++) {
+      const bit = (vbits >>> i) & 1;
+      const a = size - 11 + (i % 3), b = Math.floor(i / 3);
+      setFn(a, b, bit); setFn(b, a, bit);
+    }
+  }
+
+  // Place data bits with mask 0 ((r + c) % 2 === 0)
+  let bitIdx = 0;
+  for (let col = size - 1; col >= 1; col -= 2) {
+    if (col === 6) col--;
+    const up = (((size - 1 - col) >> 1) & 1) === 0;
+    for (let i = 0; i < size; i++) {
+      const r = up ? (size - 1 - i) : i;
+      for (let dc = 0; dc < 2; dc++) {
+        const c = col - dc;
+        if (isFn[r][c]) continue;
+        let bit = 0;
+        if (bitIdx < allCw.length * 8) {
+          bit = (allCw[bitIdx >> 3] >>> (7 - (bitIdx & 7))) & 1;
+          bitIdx++;
+        }
+        if (((r + c) & 1) === 0) bit ^= 1;
+        mat[r][c] = bit;
+      }
+    }
+  }
+
+  // Write format info for ECC-L (01) + Mask 0 (000) -> 01000 -> 0x77C4
+  const fmtBits = 0x77C4;
+  for (let i = 0; i <= 5; i++) mat[i][8] = (fmtBits >>> i) & 1;
+  mat[7][8] = (fmtBits >>> 6) & 1;
+  mat[8][8] = (fmtBits >>> 7) & 1;
+  mat[8][7] = (fmtBits >>> 8) & 1;
+  for (let i = 9; i < 15; i++) mat[8][14 - i] = (fmtBits >>> i) & 1;
+  for (let i = 0; i < 8; i++) mat[8][size - 1 - i] = (fmtBits >>> i) & 1;
+  for (let i = 8; i < 15; i++) mat[size - 15 + i][8] = (fmtBits >>> i) & 1;
+  return mat;
+}
 </script>
 </body>
 </html>

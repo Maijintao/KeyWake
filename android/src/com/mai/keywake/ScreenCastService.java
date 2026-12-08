@@ -60,6 +60,16 @@ public class ScreenCastService extends Service {
     public static final String ACTION_REMOTE_CMD = "com.mai.keywake.REMOTE_CMD";
     public static final String ACTION_STATE_CHANGED = "com.mai.keywake.CAST_STATE";
 
+    /** 独立副屏就绪/变更回调，供演讲者模式绑定 16:9 满血 Presentation 画面 */
+    public interface StageDisplayListener {
+        void onStageDisplayChanged(Display display, int width, int height);
+    }
+
+    private static volatile ScreenCastService sInstance = null;
+    private static volatile boolean sStageMode = false;
+    private static volatile StageDisplayListener sStageListener = null;
+    private static volatile boolean sRemoteCrop = false;
+
     public static final int QUALITY_3K = 0;   // 原生 3K (2520x1680 / 18Mbps / 60fps)
     public static final int QUALITY_2K = 1;   // 2K 丝滑 (1920x1280 / 12Mbps / 60fps)
     public static final int QUALITY_FAST = 2; // 极速 1.6K (1600x1066 / 8Mbps / 60fps)
@@ -87,7 +97,7 @@ public class ScreenCastService extends Service {
     }
 
     private static volatile boolean sRunning = false;
-    private static volatile int sQualityTier = QUALITY_2K; // 默认 2K 丝滑画质 (1920x1280 / 12Mbps / 60FPS)
+    private static volatile int sQualityTier = QUALITY_3K; // 默认最高原生 3K (2560px / 18Mbps / 60FPS)
     private static volatile boolean sHandshakeOk = false;
     private static volatile boolean sViaTunnel = false;
     private static volatile boolean sViaReverseLan = false;
@@ -106,6 +116,7 @@ public class ScreenCastService extends Service {
 
     private MediaProjection mediaProjection;
     private VirtualDisplay virtualDisplay;
+    private VirtualDisplay stageVirtualDisplay;
     private MediaCodec codec;
     private Surface inputSurface;
     private WsClient wsClient;
@@ -184,7 +195,7 @@ public class ScreenCastService extends Service {
         }
 
         // 阶 2：反向出站内网直连（Windows 主动出站连平板，100% 穿透 Windows 公用网络防火墙！）
-        RouteProbeResult rev = probeReverseLan(ctx, targetSessionId, port, res.tunnelUrl, token);
+        RouteProbeResult rev = probeReverseLan(ctx, lanIps, targetSessionId, port, res.tunnelUrl, token);
         if (rev.ok) {
             return rev;
         }
@@ -204,7 +215,7 @@ public class ScreenCastService extends Service {
     }
 
     private static RouteProbeResult probeReverseLan(
-            Context ctx, String targetSessionId, int pcPort, String tunnelUrl, String token) {
+            Context ctx, List<String> pcLanIps, String targetSessionId, int pcPort, String tunnelUrl, String token) {
         RouteProbeResult r = new RouteProbeResult();
         r.port = pcPort;
         r.tunnelUrl = tunnelUrl == null ? "" : tunnelUrl;
@@ -217,7 +228,7 @@ public class ScreenCastService extends Service {
             int padPort = srv.getLocalPort();
             srv.setSoTimeout(3600);
             long t0 = System.currentTimeMillis();
-            if (!pushReverseDialSignal(ctx, targetSessionId, "probe", padIps, padPort)) {
+            if (!pushReverseDialSignal(ctx, pcLanIps, targetSessionId, "probe", padIps, padPort)) {
                 return r;
             }
             long deadline = System.currentTimeMillis() + 3600L;
@@ -260,8 +271,7 @@ public class ScreenCastService extends Service {
     }
 
     private static boolean pushReverseDialSignal(
-            Context ctx, String targetSessionId, String purpose, List<String> padIps, int padPort) {
-        HttpURLConnection conn = null;
+            Context ctx, List<String> pcLanIps, String targetSessionId, String purpose, List<String> padIps, int padPort) {
         try {
             KeyIdentity id = KeyIdentity.load(ctx);
             if (!id.isValid()) return false;
@@ -282,25 +292,52 @@ public class ScreenCastService extends Service {
 
             String cipherB64 = id.encryptSignal(obj.toString());
             if (cipherB64 == null || cipherB64.isEmpty()) return false;
+            final byte[] rawBytes = cipherB64.getBytes(StandardCharsets.UTF_8);
 
-            URL url = new URL("https://ntfy.sh/" + id.cloudTopic());
-            conn = (HttpURLConnection) url.openConnection();
-            conn.setRequestMethod("POST");
-            conn.setConnectTimeout(3000);
-            conn.setReadTimeout(3000);
-            conn.setDoOutput(true);
-            conn.setRequestProperty("Title", "kw-rev");
-            byte[] body = cipherB64.getBytes(StandardCharsets.UTF_8);
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(body);
-                os.flush();
-            }
-            return conn.getResponseCode() == 200;
+            // 通道 A：纯局域网 UDP 19733 直发候选电脑 IP 与广播地址（Windows 裸网不依赖 ntfy.sh，5ms 秒触发！）
+            try (java.net.DatagramSocket ds = new java.net.DatagramSocket()) {
+                ds.setBroadcast(true);
+                if (pcLanIps != null) {
+                    for (String pcIp : pcLanIps) {
+                        try {
+                            ds.send(new java.net.DatagramPacket(rawBytes, rawBytes.length,
+                                    java.net.InetAddress.getByName(pcIp), 19733));
+                        } catch (Exception ignored) {}
+                    }
+                }
+                try {
+                    ds.send(new java.net.DatagramPacket(rawBytes, rawBytes.length,
+                            java.net.InetAddress.getByName("255.255.255.255"), 19733));
+                } catch (Exception ignored) {}
+            } catch (Exception ignored) {}
+
+            // 通道 B：并发推送至隐形加密云端信令 (ntfy.sh)，跨子网 / 严格防火墙兜底
+            final String topic = id.cloudTopic();
+            new Thread(() -> {
+                HttpURLConnection conn = null;
+                try {
+                    URL url = new URL("https://ntfy.sh/" + topic);
+                    conn = (HttpURLConnection) url.openConnection();
+                    conn.setRequestMethod("POST");
+                    conn.setConnectTimeout(2600);
+                    conn.setReadTimeout(2600);
+                    conn.setDoOutput(true);
+                    conn.setRequestProperty("Title", "kw-rev");
+                    try (OutputStream os = conn.getOutputStream()) {
+                        os.write(rawBytes);
+                        os.flush();
+                    }
+                    conn.getResponseCode();
+                } catch (Exception ignored) {
+                } finally {
+                    if (conn != null) conn.disconnect();
+                }
+            }, "KeyWake-RevCloudPush").start();
+
+            return true;
         } catch (Exception e) {
             Log.w("KeyWake", "pushReverseDialSignal err: " + e.getMessage());
             return false;
-        } finally {
-            if (conn != null) conn.disconnect();
         }
     }
 
@@ -404,7 +441,7 @@ public class ScreenCastService extends Service {
     };
 
     private final Runnable rotateCheckTask = () -> {
-        if (!sRunning || mediaProjection == null) return;
+        if (!sRunning || mediaProjection == null || sStageMode) return;
         int[] wh = readRealScreenSize();
         if (wh[0] > 0 && wh[1] > 0 && (wh[0] != lastRawW || wh[1] != lastRawH)) {
             reconfigureEncoderInPlace();
@@ -420,6 +457,144 @@ public class ScreenCastService extends Service {
     public static void setQualityTier(int tier) { sQualityTier = ((tier % 3) + 3) % 3; }
     public static boolean isRemoteSharp() { return sRemoteSharp; }
     public static int getRemoteScale() { return sRemoteScale; }
+    public static boolean isRemoteCrop() { return sRemoteCrop; }
+    public static boolean isStageMode() { return sStageMode; }
+
+    /**
+     * 切换编码器输入源：
+     * - enabled=true：启用独立 16:9 满血虚拟副屏（Presentation），平板可自由展示演讲稿而大屏只显示纯 16:9 2K/3K 幻灯片；
+     * - enabled=false：无缝切回系统 MediaProjection 镜像，用于外部 App（如 Notion / WPS）分屏协同投屏。
+     */
+    public static void setStageMode(boolean enabled, StageDisplayListener listener) {
+        sStageListener = enabled ? listener : null;
+        ScreenCastService svc = sInstance;
+        if (svc == null || !sRunning) {
+            sStageMode = false;
+            return;
+        }
+        if (sStageMode == enabled) {
+            if (enabled && listener != null && svc.stageVirtualDisplay != null) {
+                Display d = svc.stageVirtualDisplay.getDisplay();
+                int w = sEncW, h = sEncH;
+                svc.mainHandler.post(() -> listener.onStageDisplayChanged(d, w, h));
+            }
+            return;
+        }
+        sStageMode = enabled;
+        new Thread(() -> {
+            svc.reconfigureEncoderInPlace();
+            if (enabled) {
+                svc.sendCropCmdInternal(false, 0f, 0f, 1f, 1f, "");
+            }
+            if (sHandshakeOk) {
+                svc.refreshLiveStatusLine();
+            }
+        }, "KeyWake-StageSwitch").start();
+    }
+
+    /** 通知电脑大屏开启/关闭 GPU 级 ROI 区域裁剪（用于左半屏外部 App + 右半屏提词） */
+    public static void sendCropCmd(boolean enabled, float x, float y, float w, float h, String label) {
+        ScreenCastService svc = sInstance;
+        if (svc != null && sRunning) {
+            svc.sendCropCmdInternal(enabled, x, y, w, h, label);
+        }
+    }
+
+    /**
+     * 将原生 HTML 课件源码通过已打通的 WebSocket 通道直推电脑端内存（全穿透防火墙与跨段），
+     * 由电脑本地 Chrome/Edge 120Hz 原生矢量渲染 GSAP 动画，0 编码压缩、0 掉帧卡顿！
+     */
+    public static boolean pushHtmlDeckToPc(String htmlContent) {
+        ScreenCastService svc = sInstance;
+        if (svc == null || !sRunning || !sHandshakeOk || htmlContent == null || htmlContent.isEmpty()) {
+            return false;
+        }
+        WsClient c = svc.wsClient;
+        if (c == null || !c.isConnected()) return false;
+        new Thread(() -> {
+            try {
+                JSONObject obj = new JSONObject();
+                obj.put("type", "presenter_html_push");
+                obj.put("html", htmlContent);
+                c.sendText(obj.toString());
+            } catch (Exception e) {
+                svc.toastUi("推送 HTML 到电脑失败：" + e.getMessage());
+            }
+        }, "KeyWake-PushHtml").start();
+        return true;
+    }
+
+    /** 通知电脑端原生 HTML 层翻页（~5ms 触发电脑本地 GSAP 动画） */
+    public static void sendHtmlStepCmd(boolean next) {
+        ScreenCastService svc = sInstance;
+        if (svc == null || !sRunning || !sHandshakeOk) return;
+        WsClient c = svc.wsClient;
+        if (c == null || !c.isConnected()) return;
+        new Thread(() -> {
+            try {
+                c.sendText("{\"type\":\"remote_cmd\",\"cmd\":\"html_step\",\"dir\":" + (next ? 1 : -1) + "}");
+            } catch (Exception ignored) {}
+        }, "KeyWake-HtmlStep").start();
+    }
+
+    /** 关闭电脑端原生 HTML 层，切回 60FPS H.264 视频流 */
+    public static void sendHtmlCloseCmd() {
+        ScreenCastService svc = sInstance;
+        if (svc == null || !sRunning || !sHandshakeOk) return;
+        WsClient c = svc.wsClient;
+        if (c == null || !c.isConnected()) return;
+        new Thread(() -> {
+            try {
+                c.sendText("{\"type\":\"remote_cmd\",\"cmd\":\"html_close\"}");
+            } catch (Exception ignored) {}
+        }, "KeyWake-HtmlClose").start();
+    }
+
+    /** 将平板归一化激光笔坐标同步到电脑大屏（HTML 原生直渲模式专用） */
+    public static void sendLaserCmd(float nx, float ny) {
+        ScreenCastService svc = sInstance;
+        if (svc == null || !sRunning || !sHandshakeOk) return;
+        WsClient c = svc.wsClient;
+        if (c == null || !c.isConnected()) return;
+        final String payload = String.format(java.util.Locale.US,
+                "{\"type\":\"remote_cmd\",\"cmd\":\"laser\",\"x\":%.4f,\"y\":%.4f}", nx, ny);
+        new Thread(() -> {
+            try {
+                c.sendText(payload);
+            } catch (Exception ignored) {}
+        }, "KeyWake-Laser").start();
+    }
+
+    /** 直接设置大屏铺满比例（0=完整满屏不裁切, 1=零黑边cover, 2=全屏拉伸） */
+    public static void setRemoteScaleDirect(int scaleMode) {
+        ScreenCastService svc = sInstance;
+        if (svc == null || !sRunning || !sHandshakeOk) return;
+        WsClient c = svc.wsClient;
+        if (c == null || !c.isConnected()) return;
+        int safe = ((scaleMode % 3) + 3) % 3;
+        new Thread(() -> {
+            try {
+                sRemoteScale = safe;
+                c.sendText("{\"type\":\"remote_cmd\",\"cmd\":\"scale\",\"value\":" + safe + "}");
+                svc.broadcastUiRefresh();
+            } catch (Exception ignored) {}
+        }, "KeyWake-ScaleDirect").start();
+    }
+
+    /** 直接设置大屏 CAS 超清锐化开关 */
+    public static void setRemoteSharpDirect(boolean enabled) {
+        ScreenCastService svc = sInstance;
+        if (svc == null || !sRunning || !sHandshakeOk) return;
+        WsClient c = svc.wsClient;
+        if (c == null || !c.isConnected()) return;
+        new Thread(() -> {
+            try {
+                sRemoteSharp = enabled;
+                c.sendText("{\"type\":\"remote_cmd\",\"cmd\":\"sharp\",\"value\":" + enabled + "}");
+                svc.broadcastUiRefresh();
+            } catch (Exception ignored) {}
+        }, "KeyWake-SharpDirect").start();
+    }
     public static String getStatusLine() { return sStatusLine; }
     public static String getConnectedIp() { return sConnectedIp; }
     public static int getConnectedPort() { return sConnectedPort; }
@@ -510,8 +685,11 @@ public class ScreenCastService extends Service {
                     displayManager.registerDisplayListener(displayListener, mainHandler);
                 }
 
+                sInstance = this;
                 sRunning = true;
                 sHandshakeOk = false;
+                sStageMode = false;
+                sRemoteCrop = false;
                 sViaTunnel = (routeMode == ROUTE_TUNNEL);
                 sViaReverseLan = (routeMode == ROUTE_REVERSE_LAN);
                 reconfigureEncoderInPlace();
@@ -532,6 +710,31 @@ public class ScreenCastService extends Service {
             }
         }
         return START_STICKY;
+    }
+
+    private void sendCropCmdInternal(boolean enabled, float x, float y, float w, float h, String label) {
+        WsClient c = wsClient;
+        sRemoteCrop = enabled;
+        if (c == null || !c.isConnected() || !sHandshakeOk) {
+            broadcastUiRefresh();
+            return;
+        }
+        new Thread(() -> {
+            try {
+                JSONObject obj = new JSONObject();
+                obj.put("type", "remote_cmd");
+                obj.put("cmd", "crop");
+                obj.put("enabled", enabled);
+                obj.put("x", x);
+                obj.put("y", y);
+                obj.put("w", w);
+                obj.put("h", h);
+                obj.put("label", label == null ? "" : label);
+                c.sendText(obj.toString());
+                broadcastUiRefresh();
+            } catch (Exception ignored) {
+            }
+        }, "KeyWake-CropCmd").start();
     }
 
     private void sendRemoteCmd(String cmd) {
@@ -623,6 +826,7 @@ public class ScreenCastService extends Service {
                             } else if ("display_state".equals(type)) {
                                 sRemoteSharp = obj.optBoolean("sharp", sRemoteSharp);
                                 sRemoteScale = obj.optInt("scale", sRemoteScale);
+                                sRemoteCrop = obj.optBoolean("crop", sRemoteCrop);
                                 broadcastUiRefresh();
                             }
                         } catch (Exception ignored) {
@@ -705,7 +909,8 @@ public class ScreenCastService extends Service {
                             revSrv = new ServerSocket(0);
                             int padPort = revSrv.getLocalPort();
                             final String sidForRev = targetSessionId;
-                            new Thread(() -> pushReverseDialSignal(this, sidForRev, "cast", padIps, padPort),
+                            final List<String> pcIpsForRev = ipList;
+                            new Thread(() -> pushReverseDialSignal(this, pcIpsForRev, sidForRev, "cast", padIps, padPort),
                                     "KeyWake-RevSignalPush").start();
                             client = WsClient.acceptReverse(revSrv, id.sessionToken(), 4200, wsListener);
                             usedReverseLan = true;
@@ -830,9 +1035,10 @@ public class ScreenCastService extends Service {
     private void refreshLiveStatusLine() {
         if (!sHandshakeOk) return;
         String route = sViaTunnel ? "[跨网反代]" : (sViaReverseLan ? "[反向内网穿透]" : ("[内网直连 " + targetIp + "]"));
+        String modeTag = sStageMode ? " · 演讲副屏" : (sRemoteCrop ? " · 区域裁剪" : "");
         String viewerTip = lastViewers > 0 ? ("电脑实收 " + lastRxFps + " FPS") : "等待电脑窗口";
         String rttTip = lastRttMs > 0 ? (" · " + lastRttMs + "ms") : "";
-        String line = "● " + route + " → " + targetHost + " (" + sEncW + "×" + sEncH + ") · " + viewerTip + rttTip;
+        String line = "● " + route + modeTag + " → " + targetHost + " (" + sEncW + "×" + sEncH + ") · " + viewerTip + rttTip;
         updateState(line, targetIp, targetPort, targetHost, targetSessionId);
         startForegroundCompat(line);
     }
@@ -851,6 +1057,9 @@ public class ScreenCastService extends Service {
             encodeThread = null;
             if (virtualDisplay != null) {
                 try { virtualDisplay.setSurface(null); } catch (Exception ignored) {}
+            }
+            if (stageVirtualDisplay != null) {
+                try { stageVirtualDisplay.setSurface(null); } catch (Exception ignored) {}
             }
             try { if (codec != null) { codec.stop(); codec.release(); } } catch (Exception ignored) {}
             codec = null;
@@ -885,9 +1094,17 @@ public class ScreenCastService extends Service {
                 fps = 60;
             }
 
-            float scale = Math.min(1f, (float) maxEdge / Math.max(rawW, rawH));
-            int encW = align16(Math.round(rawW * scale));
-            int encH = align16(Math.round(rawH * scale));
+            int encW;
+            int encH;
+            if (sStageMode) {
+                // 独立演讲副屏模式：始终输出标准 16:9 满血高清画幅，绝不因分屏或平板比例缩水！
+                encW = align16(maxEdge);
+                encH = align16(Math.round(maxEdge * 9f / 16f));
+            } else {
+                float scale = Math.min(1f, (float) maxEdge / Math.max(rawW, rawH));
+                encW = align16(Math.round(rawW * scale));
+                encH = align16(Math.round(rawH * scale));
+            }
             sEncW = encW;
             sEncH = encH;
 
@@ -905,14 +1122,39 @@ public class ScreenCastService extends Service {
                 inputSurface = codec.createInputSurface();
                 codec.start();
 
-                if (virtualDisplay == null) {
-                    virtualDisplay = mediaProjection.createVirtualDisplay(
-                            "KeyWakeCast", encW, encH, dpi,
-                            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                            inputSurface, null, null);
+                if (sStageMode) {
+                    // 关键：副屏 DPI 按标准桌面 1x 比例配置（1920x1080 -> 160dpi, 2560x1440 -> 213dpi），
+                    // 让 HTML 幻灯片在副屏 WebView 中始终拿到标准桌面 1920x1080 CSS 视口，彻底杜绝放大裁边！
+                    int stageDpi = encW >= 2400 ? 213 : 160;
+                    if (stageVirtualDisplay == null && displayManager != null) {
+                        stageVirtualDisplay = displayManager.createVirtualDisplay(
+                                "KeyWakeStage", encW, encH, stageDpi,
+                                inputSurface,
+                                DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION);
+                    } else if (stageVirtualDisplay != null) {
+                        stageVirtualDisplay.resize(encW, encH, stageDpi);
+                        stageVirtualDisplay.setSurface(inputSurface);
+                    }
+                    final Display stageDisp = stageVirtualDisplay != null ? stageVirtualDisplay.getDisplay() : null;
+                    final StageDisplayListener cb = sStageListener;
+                    if (cb != null && stageDisp != null) {
+                        final int fw = encW, fh = encH;
+                        mainHandler.post(() -> cb.onStageDisplayChanged(stageDisp, fw, fh));
+                    }
                 } else {
-                    virtualDisplay.resize(encW, encH, dpi);
-                    virtualDisplay.setSurface(inputSurface);
+                    if (stageVirtualDisplay != null) {
+                        try { stageVirtualDisplay.release(); } catch (Exception ignored) {}
+                        stageVirtualDisplay = null;
+                    }
+                    if (virtualDisplay == null) {
+                        virtualDisplay = mediaProjection.createVirtualDisplay(
+                                "KeyWakeCast", encW, encH, dpi,
+                                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                                inputSurface, null, null);
+                    } else {
+                        virtualDisplay.resize(encW, encH, dpi);
+                        virtualDisplay.setSurface(inputSurface);
+                    }
                 }
 
                 encoding = true;
@@ -937,7 +1179,13 @@ public class ScreenCastService extends Service {
         fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, fps);
         fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 500_000L);
         if (highProfile) {
-            fmt.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh);
+            // 使用 ConstrainedBaseline（兼容回退 Baseline）：H.264 规范强制 0 重排帧，
+            // 彻底消除 Windows Chrome/Edge (MediaFoundation/D3D11) 对 High Profile 强行缓存 4~8 帧 (+150ms) 的固有延迟！
+            if (Build.VERSION.SDK_INT >= 27) {
+                fmt.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline);
+            } else {
+                fmt.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
+            }
             fmt.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel51);
         }
         return fmt;
@@ -1035,6 +1283,10 @@ public class ScreenCastService extends Service {
     private void stopAllAndFinish(String reason) {
         sRunning = false;
         sHandshakeOk = false;
+        sStageMode = false;
+        sRemoteCrop = false;
+        sStageListener = null;
+        if (sInstance == this) sInstance = null;
         BeaconListener.removeListener(beaconCallback);
         if (displayManager != null) {
             try { displayManager.unregisterDisplayListener(displayListener); } catch (Exception ignored) {}
@@ -1048,6 +1300,8 @@ public class ScreenCastService extends Service {
             encoding = false;
             try { if (encodeThread != null) encodeThread.join(400); } catch (Exception ignored) {}
             encodeThread = null;
+            try { if (stageVirtualDisplay != null) stageVirtualDisplay.release(); } catch (Exception ignored) {}
+            stageVirtualDisplay = null;
             try { if (virtualDisplay != null) virtualDisplay.release(); } catch (Exception ignored) {}
             virtualDisplay = null;
             try { if (codec != null) { codec.stop(); codec.release(); } } catch (Exception ignored) {}

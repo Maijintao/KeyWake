@@ -31,6 +31,7 @@ type Conn struct {
 	netConn  net.Conn
 	br       *bufio.Reader
 	wmu      sync.Mutex
+	wbuf     []byte // 复用发送缓冲，合并 WS 帧头与负载为单次 Write，彻底消除 Windows TCP Delayed ACK (+40ms)
 	closed   bool
 	isClient bool
 }
@@ -225,15 +226,17 @@ func (c *Conn) WriteFrame(opcode byte, payload []byte) error {
 		hl += 4
 	}
 
-	if _, err := c.netConn.Write(head[:hl]); err != nil {
-		return err
+	total := hl + n
+	if cap(c.wbuf) < total {
+		c.wbuf = make([]byte, total+65536)
 	}
+	pkt := c.wbuf[:total]
+	copy(pkt[:hl], head[:hl])
 	if n > 0 {
-		if _, err := c.netConn.Write(payload); err != nil {
-			return err
-		}
+		copy(pkt[hl:], payload)
 	}
-	return nil
+	_, err := c.netConn.Write(pkt)
+	return err
 }
 
 // Close 关闭底层连接。

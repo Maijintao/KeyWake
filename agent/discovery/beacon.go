@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mai/keywake/agent/identity"
@@ -184,13 +185,12 @@ func StartBroadcaster(ctx context.Context, cfg *identity.KeyConfig, sessionID st
 }
 
 // StartCloudSignaler 通过免账号公共信令 (ntfy.sh) 定期推送 AES-256-GCM 端到端加密后的电脑最新地址与反代隧道，
-// 彻底穿透校园网 VLAN / 跨网段隔离，且第三方抓包只能看到不可解密的随机密文。
+// 彻底穿透校园网 VLAN / 跨网段隔离；启动前 10 秒密集推送（0s/2s/5s），大幅缩短出差陌生电脑跨网发现耗时。
 func StartCloudSignaler(ctx context.Context, cfg *identity.KeyConfig, sessionID string, getTunnel func() string, trigger <-chan struct{}) {
-	topic := cfg.CloudTopic()
-	endpoint := "https://ntfy.sh/" + topic
-	client := &http.Client{Timeout: 6 * time.Second}
+	client := &http.Client{Timeout: 4 * time.Second}
 
 	pushOnce := func() {
+		endpoint := "https://ntfy.sh/" + cfg.CloudTopic()
 		b := buildBeacon(cfg, sessionID, getTunnel())
 		plain, err := json.Marshal(b)
 		if err != nil {
@@ -212,10 +212,22 @@ func StartCloudSignaler(ctx context.Context, cfg *identity.KeyConfig, sessionID 
 		_ = resp.Body.Close()
 	}
 
-	pushOnce()
+	go pushOnce()
 	log.Printf("[KeyWake] 跨网段隐形加密信令已就绪 (AES-256-GCM E2EE)")
 
-	ticker := time.NewTicker(8 * time.Second)
+	// 启动前 10 秒密集补发（2s / 5s），防止先插盘后开平板刚好错过首包而干等
+	go func() {
+		for _, delay := range []time.Duration{2 * time.Second, 3 * time.Second} {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(delay):
+				pushOnce()
+			}
+		}
+	}()
+
+	ticker := time.NewTicker(7 * time.Second)
 	defer ticker.Stop()
 
 	for {
@@ -223,9 +235,9 @@ func StartCloudSignaler(ctx context.Context, cfg *identity.KeyConfig, sessionID 
 		case <-ctx.Done():
 			return
 		case <-trigger:
-			pushOnce()
+			go pushOnce()
 		case <-ticker.C:
-			pushOnce()
+			go pushOnce()
 		}
 	}
 }
@@ -243,11 +255,81 @@ type ReverseDialRequest struct {
 	Sig           string   `json:"sig"`
 }
 
-// StartReverseListener 订阅同一隐形加密信令频道，收到合法平板发来的反连指令后立即回调 onReq 让电脑主动出站直连平板。
+// ReverseUDPPort 为纯局域网 UDP 反向出站触发端口（Windows 裸网不依赖外网 ntfy.sh 也能 5ms 触发主动出站直连）。
+const ReverseUDPPort = 19733
+
+// StartReverseListener 双通道订阅反向出站指令（纯局域网 UDP 19733 + 隐形加密云端信令），
+// 谁先到达即去重触发 onReq 让电脑主动出站直连平板，彻底摆脱对国外 ntfy.sh 的单点依赖！
 func StartReverseListener(ctx context.Context, cfg *identity.KeyConfig, sessionID string, onReq func(ReverseDialRequest)) {
+	var seenMu sync.Mutex
+	seen := map[string]bool{}
+
+	handleCipher := func(cipherB64 string, source string) {
+		cipherB64 = strings.TrimSpace(cipherB64)
+		if cipherB64 == "" {
+			return
+		}
+		plain, err := cfg.DecryptSignal(cipherB64)
+		if err != nil {
+			return
+		}
+		var r ReverseDialRequest
+		if json.Unmarshal(plain, &r) != nil || r.Type != "reverse_dial" {
+			return
+		}
+		if r.KeyID != cfg.KeyID || r.PadPort <= 0 || len(r.PadIPs) == 0 {
+			return
+		}
+		if r.TargetSession != "" && r.TargetSession != sessionID {
+			return
+		}
+		nowSec := time.Now().Unix()
+		if nowSec-r.TS > 180 || r.TS-nowSec > 180 {
+			return
+		}
+		expectedSig := identity.SignHMAC(cfg.Secret, fmt.Sprintf("rev|%s|%s|%d|%d", r.KeyID, r.TargetSession, r.PadPort, r.TS))
+		if !hmac.Equal([]byte(expectedSig), []byte(strings.TrimSpace(r.Sig))) {
+			return
+		}
+		dedupKey := fmt.Sprintf("%s|%s|%d|%d", r.Purpose, r.Nonce, r.PadPort, r.TS)
+		seenMu.Lock()
+		if seen[dedupKey] {
+			seenMu.Unlock()
+			return
+		}
+		seen[dedupKey] = true
+		seenMu.Unlock()
+		if onReq != nil {
+			log.Printf("[KeyWake] 经由[%s]收到 Pad 合法反向直连信令 -> %v:%d", source, r.PadIPs, r.PadPort)
+			go onReq(r)
+		}
+	}
+
+	// 通道 A：纯局域网 UDP 19733 监听（无外网/裸校园网 5ms 秒触发）
+	go func() {
+		pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: ReverseUDPPort})
+		if err != nil {
+			return
+		}
+		go func() {
+			<-ctx.Done()
+			_ = pc.Close()
+		}()
+		buf := make([]byte, 8192)
+		for {
+			n, _, err := pc.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if n > 0 {
+				handleCipher(string(buf[:n]), "局域网UDP")
+			}
+		}
+	}()
+
+	// 通道 B：隐形加密云端信令 (ntfy.sh)，跨 VLAN / 严格入站防火墙兜底
 	topic := cfg.CloudTopic()
 	endpoint := "https://ntfy.sh/" + topic + "/json?since=10s"
-	seen := map[string]bool{}
 
 	for {
 		if ctx.Err() != nil {
@@ -278,36 +360,7 @@ func StartReverseListener(ctx context.Context, cfg *identity.KeyConfig, sessionI
 			if json.Unmarshal(sc.Bytes(), &ev) != nil || ev.Event != "message" || ev.Message == "" {
 				continue
 			}
-			plain, err := cfg.DecryptSignal(ev.Message)
-			if err != nil {
-				continue
-			}
-			var r ReverseDialRequest
-			if json.Unmarshal(plain, &r) != nil || r.Type != "reverse_dial" {
-				continue
-			}
-			if r.KeyID != cfg.KeyID || r.PadPort <= 0 || len(r.PadIPs) == 0 {
-				continue
-			}
-			if r.TargetSession != "" && r.TargetSession != sessionID {
-				continue
-			}
-			nowSec := time.Now().Unix()
-			if nowSec-r.TS > 180 || r.TS-nowSec > 180 {
-				continue
-			}
-			expectedSig := identity.SignHMAC(cfg.Secret, fmt.Sprintf("rev|%s|%s|%d|%d", r.KeyID, r.TargetSession, r.PadPort, r.TS))
-			if !hmac.Equal([]byte(expectedSig), []byte(strings.TrimSpace(r.Sig))) {
-				continue
-			}
-			dedupKey := fmt.Sprintf("%s|%s|%d|%d", r.Purpose, r.Nonce, r.PadPort, r.TS)
-			if seen[dedupKey] {
-				continue
-			}
-			seen[dedupKey] = true
-			if onReq != nil {
-				go onReq(r)
-			}
+			handleCipher(ev.Message, "加密云信令")
 		}
 		_ = resp.Body.Close()
 

@@ -3,6 +3,7 @@ package capture
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 )
@@ -18,10 +19,11 @@ func OpenPath(path string) error {
 	return exec.Command("xdg-open", path).Start()
 }
 
-// OpenBrowser 自动在讲台电脑弹出全屏大屏展示窗口（优先无地址栏沉浸窗口，失败必定回退默认浏览器）。
+// OpenBrowser 自动在讲台电脑弹出真·全屏大屏展示窗口（独立临时 Profile 确保 --start-fullscreen 100% 生效，不被已开浏览器吞掉）。
 func OpenBrowser(url string) {
+	profileDir := filepath.Join(os.TempDir(), "keywake_stage_profile")
 	if runtime.GOOS == "windows" {
-		// 优先尝试系统自带 Edge 的无地址栏 App 窗口模式
+		// 优先尝试系统自带 Edge / Chrome 独立无地址栏真全屏模式
 		edgePaths := []string{
 			`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`,
 			`C:\Program Files\Microsoft\Edge\Application\msedge.exe`,
@@ -29,7 +31,13 @@ func OpenBrowser(url string) {
 		}
 		for _, p := range edgePaths {
 			if _, err := os.Stat(p); err == nil {
-				if err := exec.Command(p, "--app="+url, "--start-maximized").Start(); err == nil {
+				if err := exec.Command(p,
+					"--user-data-dir="+profileDir,
+					"--app="+url,
+					"--start-fullscreen",
+					"--no-first-run",
+					"--no-default-browser-check",
+					"--disable-infobars").Start(); err == nil {
 					return
 				}
 			}
@@ -38,14 +46,24 @@ func OpenBrowser(url string) {
 		return
 	}
 	if runtime.GOOS == "darwin" {
-		// 优先 Chrome / Edge 无地址栏沉浸窗口，确认 App 存在且 Run 成功，否则回退默认浏览器
+		// 使用独立临时 user-data-dir，确保即使本机已开 Chrome/Edge 也能 100% 强制以真全屏启动
 		if _, err := os.Stat("/Applications/Google Chrome.app"); err == nil {
-			if err := exec.Command("open", "-na", "Google Chrome", "--args", "--app="+url).Run(); err == nil {
+			if err := exec.Command("open", "-na", "Google Chrome", "--args",
+				"--user-data-dir="+profileDir,
+				"--app="+url,
+				"--start-fullscreen",
+				"--no-first-run",
+				"--no-default-browser-check").Run(); err == nil {
 				return
 			}
 		}
 		if _, err := os.Stat("/Applications/Microsoft Edge.app"); err == nil {
-			if err := exec.Command("open", "-na", "Microsoft Edge", "--args", "--app="+url).Run(); err == nil {
+			if err := exec.Command("open", "-na", "Microsoft Edge", "--args",
+				"--user-data-dir="+profileDir,
+				"--app="+url,
+				"--start-fullscreen",
+				"--no-first-run",
+				"--no-default-browser-check").Run(); err == nil {
 				return
 			}
 		}

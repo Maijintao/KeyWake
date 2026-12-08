@@ -38,6 +38,9 @@ public final class KeyIdentity {
 
     public static KeyIdentity load(Context ctx) {
         SharedPreferences sp = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE);
+        if (sp.getBoolean("unpaired", false)) {
+            return new KeyIdentity("未绑定", "", DEFAULT_SERVICE_PORT);
+        }
         String id = sp.getString("key_id", "");
         String sec = sp.getString("secret", "");
         int port = sp.getInt("port", DEFAULT_SERVICE_PORT);
@@ -60,15 +63,41 @@ public final class KeyIdentity {
             }
         } catch (Exception ignored) {
         }
-        return new KeyIdentity("UNPAIRED", "", DEFAULT_SERVICE_PORT);
+        return new KeyIdentity("未绑定", "", DEFAULT_SERVICE_PORT);
     }
 
     public static void save(Context ctx, String keyId, String secret, int port) {
         ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+                .putBoolean("unpaired", false)
                 .putString("key_id", keyId == null ? "" : keyId.trim())
                 .putString("secret", secret == null ? "" : secret.trim())
                 .putInt("port", port > 0 ? port : DEFAULT_SERVICE_PORT)
                 .apply();
+    }
+
+    /** 解除当前 U 盘绑定，清空本地钥匙（用于换人/换 U 盘重新绑定） */
+    public static void clear(Context ctx) {
+        ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+                .putBoolean("unpaired", true)
+                .remove("key_id")
+                .remove("secret")
+                .apply();
+    }
+
+    /** 解析并导入 U 盘 bin/key.json 文件内容 */
+    public static KeyIdentity importFromJson(Context ctx, String rawJson) {
+        try {
+            JSONObject obj = new JSONObject(rawJson);
+            String id = obj.optString("key_id", "").trim();
+            String sec = obj.optString("secret", "").trim();
+            int port = obj.optInt("port", DEFAULT_SERVICE_PORT);
+            if (!id.isEmpty() && sec.length() >= 32) {
+                save(ctx, id, sec, port);
+                return new KeyIdentity(id, sec, port);
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
     }
 
     public static boolean isAutoWake(Context ctx) {

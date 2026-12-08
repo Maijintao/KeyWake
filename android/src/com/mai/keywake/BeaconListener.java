@@ -67,6 +67,50 @@ public final class BeaconListener {
     private static volatile boolean running = false;
     private static DatagramSocket socket;
     private static WifiManager.MulticastLock multicastLock;
+    private static volatile HttpURLConnection activeCloudConn;
+
+    /** 切换/重新绑定 U 盘钥匙后立即清空旧在线列表并打断旧云信令长连，秒切新钥匙频道！ */
+    public static void resetForNewKey(Context ctx) {
+        LIVE.clear();
+        HttpURLConnection c = activeCloudConn;
+        if (c != null) {
+            new Thread(() -> {
+                try { c.disconnect(); } catch (Exception ignored) {}
+            }, "KeyWake-ResetCloud").start();
+        }
+        if (ctx != null) {
+            ensureStarted(ctx.getApplicationContext());
+        }
+    }
+
+    /** 扫码绑定后直接将二维码里携带的当前讲台电脑注入在线列表（0.1 秒秒现，不等云信令） */
+    public static void injectPairedHost(
+            String keyId, String host, String ipsCsv, int port, String tunnelUrl) {
+        if ((ipsCsv == null || ipsCsv.trim().isEmpty()) && (tunnelUrl == null || tunnelUrl.trim().isEmpty())) {
+            return;
+        }
+        String firstIp = "";
+        if (ipsCsv != null && !ipsCsv.trim().isEmpty()) {
+            firstIp = ipsCsv.split(",")[0].trim();
+        }
+        String safeHost = (host == null || host.trim().isEmpty()) ? (firstIp.isEmpty() ? "KeyWake-PC" : firstIp) : host.trim();
+        long now = System.currentTimeMillis();
+        DiscoveredHost dh = new DiscoveredHost(
+                keyId == null ? "" : keyId,
+                "PAIR-" + now,
+                safeHost,
+                "PC",
+                firstIp,
+                ipsCsv == null ? "" : ipsCsv.trim(),
+                port > 0 ? port : KeyIdentity.DEFAULT_SERVICE_PORT,
+                tunnelUrl == null ? "" : tunnelUrl.trim(),
+                now / 1000L,
+                now);
+        LIVE.put(keyId + "|pair|" + safeHost, dh);
+        for (Callback cb : CALLBACKS) {
+            try { cb.onHostFound(dh); } catch (Exception ignored) {}
+        }
+    }
 
     public static void addListener(Context ctx, Callback cb) {
         if (cb != null && !CALLBACKS.contains(cb)) {
@@ -151,7 +195,8 @@ public final class BeaconListener {
                 }
                 String url = "https://ntfy.sh/" + id.cloudTopic() + "/json?since=25s";
                 conn = (HttpURLConnection) new URL(url).openConnection();
-                conn.setConnectTimeout(8000);
+                activeCloudConn = conn;
+                conn.setConnectTimeout(3500);
                 conn.setReadTimeout(65000);
                 conn.setRequestProperty("Accept", "application/x-ndjson");
                 if (conn.getResponseCode() == 200) {
@@ -176,9 +221,10 @@ public final class BeaconListener {
                 }
             } catch (Exception ignored) {
             } finally {
+                if (activeCloudConn == conn) activeCloudConn = null;
                 if (conn != null) conn.disconnect();
             }
-            try { Thread.sleep(2000L); } catch (InterruptedException e) { break; }
+            try { Thread.sleep(1000L); } catch (InterruptedException e) { break; }
         }
     }
 

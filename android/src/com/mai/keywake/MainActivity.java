@@ -41,10 +41,11 @@ public class MainActivity extends Activity {
 
     private static final int REQ_MEDIA_PROJ = 9101;
     private static final int REQ_PICK_FILE = 9102;
+    private static final int REQ_IMPORT_KEY = 9103;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private TextView keyIdText, statusText, inlineBanner;
-    private Button mainCastBtn, sendFileBtn, qualityBtn;
+    private Button mainCastBtn, presenterBtn, sendFileBtn, qualityBtn;
     private Button remoteFsBtn, remoteScaleBtn, remoteSharpBtn, remoteSyncBtn;
     private LinearLayout remotePanel, hostListContainer;
     private long lastSeenBannerSeq = 0L;
@@ -84,86 +85,102 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (getWindow() != null) {
+            getWindow().setStatusBarColor(0xFF000000);
+            getWindow().setNavigationBarColor(0xFF000000);
+        }
 
         ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(0xFF0E0F12);
+        scroll.setBackgroundColor(0xFF000000);
+        scroll.setFillViewport(true);
+
+        // 平板横屏居中容器（限制最大宽 680dp，保持剧场级留白与精致比例）
+        LinearLayout outerCenter = new LinearLayout(this);
+        outerCenter.setOrientation(LinearLayout.VERTICAL);
+        outerCenter.setGravity(Gravity.CENTER_HORIZONTAL);
+        outerCenter.setPadding(dp(24), dp(36), dp(24), dp(36));
+        scroll.addView(outerCenter, new ScrollView.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        int contentW = Math.min(screenW - dp(48), dp(680));
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        int pad = dp(24);
-        root.setPadding(pad, dp(42), pad, dp(36));
-        scroll.addView(root);
+        outerCenter.addView(root, new LinearLayout.LayoutParams(contentW, LinearLayout.LayoutParams.WRAP_CONTENT));
 
+        // 顶部极简标题栏（纯黑白，无红点）
         LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setPadding(dp(2), 0, dp(2), dp(20));
         root.addView(topBar);
 
-        View redDot = new View(this);
-        GradientDrawable dotBg = new GradientDrawable();
-        dotBg.setShape(GradientDrawable.OVAL);
-        dotBg.setColor(0xFFF21E18);
-        redDot.setBackground(dotBg);
-        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(11), dp(11));
-        dotLp.rightMargin = dp(10);
-        topBar.addView(redDot, dotLp);
-
         TextView title = new TextView(this);
-        title.setText("KEYWAKE  v1.0");
-        title.setTextColor(0xFFF2F2F5);
-        title.setTextSize(22f);
-        title.setLetterSpacing(0.14f);
+        title.setText("KEYWAKE");
+        title.setTextColor(0xFFFAFAFA);
+        title.setTextSize(20f);
+        title.setLetterSpacing(0.28f);
         title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-        topBar.addView(title);
+        topBar.addView(title, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView sub = new TextView(this);
-        sub.setText("穿透 Win 公用防火墙 · 默认 2K 无黑边自动全屏 · 绕 VPN 直连");
-        sub.setTextColor(0xFF8E909A);
-        sub.setTextSize(12.5f);
-        sub.setPadding(0, dp(6), 0, dp(16));
-        root.addView(sub);
+        TextView verTag = new TextView(this);
+        verTag.setText("v1.1 · PRESENTER");
+        verTag.setTextColor(0xFF71717A);
+        verTag.setTextSize(11f);
+        verTag.setLetterSpacing(0.14f);
+        verTag.setTypeface(Typeface.MONOSPACE);
+        topBar.addView(verTag);
 
-        // 原生页面内嵌 Nothing 胶囊提示条（彻底取代会被 ColorOS 投屏渲染成纯黑块的系统 Toast）
+        // 原生页面内嵌极简提示条（黑底细边，杜绝系统 Toast 投屏黑块）
         inlineBanner = new TextView(this);
-        inlineBanner.setTextColor(Color.WHITE);
-        inlineBanner.setTextSize(13f);
-        inlineBanner.setPadding(dp(16), dp(11), dp(16), dp(11));
+        inlineBanner.setTextColor(0xFFFAFAFA);
+        inlineBanner.setTextSize(12.5f);
+        inlineBanner.setPadding(dp(14), dp(10), dp(14), dp(10));
         inlineBanner.setVisibility(View.GONE);
         LinearLayout.LayoutParams banLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         banLp.bottomMargin = dp(14);
         root.addView(inlineBanner, banLp);
 
+        // 主控制台卡片（极致克制黑底 + 1px 细灰边）
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(20), dp(22), dp(20), dp(22));
-        GradientDrawable cardBg = new GradientDrawable();
-        cardBg.setColor(0xFF18191E);
-        cardBg.setCornerRadius(dp(22));
-        cardBg.setStroke(dp(1), 0x1AFFFFFF);
-        card.setBackground(cardBg);
+        card.setPadding(dp(24), dp(24), dp(24), dp(22));
+        card.setBackground(makeSurface(0xFF0C0C0F, 0xFF222227, 16));
         root.addView(card);
 
         TextView tag = new TextView(this);
-        tag.setText("USB KEY IDENTITY · PRE-VERIFIED HANDSHAKE");
-        tag.setTextColor(0xFF8E909A);
-        tag.setTextSize(11f);
-        tag.setLetterSpacing(0.12f);
+        tag.setText("KEY IDENTITY");
+        tag.setTextColor(0xFF71717A);
+        tag.setTextSize(10.5f);
+        tag.setLetterSpacing(0.18f);
+        tag.setTypeface(Typeface.MONOSPACE);
         card.addView(tag);
 
         keyIdText = new TextView(this);
-        keyIdText.setTextColor(0xFFF2F2F5);
-        keyIdText.setTextSize(26f);
+        keyIdText.setTextColor(0xFFFAFAFA);
+        keyIdText.setTextSize(28f);
+        keyIdText.setLetterSpacing(0.08f);
         keyIdText.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         keyIdText.setPadding(0, dp(6), 0, dp(8));
         card.addView(keyIdText);
 
         statusText = new TextView(this);
-        statusText.setTextColor(0xFFF21E18);
-        statusText.setTextSize(13.5f);
+        statusText.setTextColor(0xFFA1A1AA);
+        statusText.setTextSize(13f);
+        statusText.setLineSpacing(dp(3), 1f);
         card.addView(statusText);
 
-        mainCastBtn = makePillBtn("● 一键握手投屏", true, v -> {
+        // 核心双操作行：主操作（纯白黑字） + 演讲者模式（黑底白边）
+        LinearLayout heroRow = new LinearLayout(this);
+        heroRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams heroLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        heroLp.topMargin = dp(20);
+        card.addView(heroRow, heroLp);
+
+        mainCastBtn = makeHeroBtn("开始投屏", true, v -> {
             if (ScreenCastService.isRunning()) {
                 Intent stop = new Intent(this, ScreenCastService.class);
                 stop.setAction(ScreenCastService.ACTION_STOP);
@@ -173,28 +190,39 @@ public class MainActivity extends Activity {
                 if (latest != null) {
                     preVerifyThenRequestCast(latest.ipsCsv, latest.port, latest.tunnelUrl, latest.host, latest.sessionId);
                 } else {
-                    showInlineBanner("未发现 U 盘电脑，请先插入 U 盘启动电脑端或点「应急输 IP」", true);
+                    showInlineBanner("未发现 U 盘电脑，请插入 U 盘启动或点「直连 IP」", true);
                 }
             }
         });
-        LinearLayout.LayoutParams bigLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        bigLp.topMargin = dp(16);
-        card.addView(mainCastBtn, bigLp);
+        heroRow.addView(mainCastBtn, weightLp(0, 5));
 
-        // ---- 讲台大屏远程遥控面板（全屏 / 比例 / 锐化 / 刷帧，不用跑回讲台！） ----
+        presenterBtn = makeHeroBtn("演讲者模式", false, v -> {
+            startActivity(new Intent(this, PresenterActivity.class));
+        });
+        heroRow.addView(presenterBtn, weightLp(5, 0));
+
+        // 极细分割线
+        View divider = new View(this);
+        divider.setBackgroundColor(0xFF1D1D22);
+        LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(1));
+        divLp.topMargin = dp(20);
+        divLp.bottomMargin = dp(16);
+        card.addView(divider, divLp);
+
+        // ---- 讲台大屏远程遥控 ----
         remotePanel = new LinearLayout(this);
         remotePanel.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams rpLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        rpLp.topMargin = dp(14);
-        card.addView(remotePanel, rpLp);
+        card.addView(remotePanel, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         TextView remoteLabel = new TextView(this);
-        remoteLabel.setText("讲台大屏远程遥控（在平板上直接控制电脑屏幕）");
-        remoteLabel.setTextColor(0xFF8E909A);
-        remoteLabel.setTextSize(11.5f);
-        remoteLabel.setPadding(dp(2), 0, 0, dp(8));
+        remoteLabel.setText("STAGE DISPLAY CONTROL");
+        remoteLabel.setTextColor(0xFF71717A);
+        remoteLabel.setTextSize(10.5f);
+        remoteLabel.setLetterSpacing(0.16f);
+        remoteLabel.setTypeface(Typeface.MONOSPACE);
+        remoteLabel.setPadding(dp(2), 0, 0, dp(10));
         remotePanel.addView(remoteLabel);
 
         LinearLayout remoteRow = new LinearLayout(this);
@@ -202,26 +230,26 @@ public class MainActivity extends Activity {
         remotePanel.addView(remoteRow, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        remoteFsBtn = makePillBtn("⛶ 电脑全屏", false, v -> sendRemoteCmd("fullscreen", "已发送：切换电脑全屏"));
-        remoteScaleBtn = makePillBtn("比例：完整满屏", false, v -> sendRemoteCmd("scale", "已切换电脑大屏铺满比例"));
-        remoteSharpBtn = makePillBtn("✦ 锐化：关", false, v -> sendRemoteCmd("sharp", "已切换电脑超清锐化"));
-        remoteSyncBtn = makePillBtn("↻ 刷帧", false, v -> sendRemoteCmd("sync", "已刷新画面关键帧"));
+        remoteFsBtn = makeGridBtn("电脑全屏", v -> sendRemoteCmd("fullscreen", "已发送：切换电脑全屏"));
+        remoteScaleBtn = makeGridBtn("比例 · 铺满", v -> sendRemoteCmd("scale", "已切换大屏显示比例"));
+        remoteSharpBtn = makeGridBtn("锐化 · 关", v -> sendRemoteCmd("sharp", "已切换超清锐化"));
+        remoteSyncBtn = makeGridBtn("刷新画面", v -> sendRemoteCmd("sync", "已请求刷新关键帧"));
         remoteRow.addView(remoteFsBtn, weightLp(0, 4));
         remoteRow.addView(remoteScaleBtn, weightLp(4, 4));
         remoteRow.addView(remoteSharpBtn, weightLp(4, 4));
         remoteRow.addView(remoteSyncBtn, weightLp(4, 0));
 
-        // ---- 常用工具栏（甩文件 / 三档画质 / 应急输 IP / 钥匙） ----
+        // ---- 常用工具行 ----
         LinearLayout subRow = new LinearLayout(this);
         subRow.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        rowLp.topMargin = dp(10);
+        rowLp.topMargin = dp(8);
         card.addView(subRow, rowLp);
 
-        sendFileBtn = makePillBtn("⬆ 甩文件打开", false, v -> openFilePickerForUpload());
+        sendFileBtn = makeGridBtn("甩文件", v -> openFilePickerForUpload());
         subRow.addView(sendFileBtn, weightLp(0, 4));
-        qualityBtn = makePillBtn("画质：2K 丝滑", false, v -> {
+        qualityBtn = makeGridBtn("画质 · 2K", v -> {
             int next = (ScreenCastService.getQualityTier() + 1) % 3;
             ScreenCastService.setQualityTier(next);
             if (ScreenCastService.isRunning()) {
@@ -230,19 +258,21 @@ public class MainActivity extends Activity {
                 startService(sw);
             }
             refreshUI();
-            String tip = next == ScreenCastService.QUALITY_3K ? "原生 3K (18Mbps · 60FPS)"
-                    : (next == ScreenCastService.QUALITY_2K ? "2K 丝滑 (12Mbps · 60FPS)" : "极速 1.6K (8Mbps · 60FPS)");
-            showInlineBanner("已切至 " + tip, false);
+            String tip = next == ScreenCastService.QUALITY_3K ? "已切至原生 3K (18Mbps · 60FPS)"
+                    : (next == ScreenCastService.QUALITY_2K ? "已切至 2K 丝滑 (12Mbps · 60FPS)" : "已切至极速 1.6K (8Mbps · 60FPS)");
+            showInlineBanner(tip, false);
         });
         subRow.addView(qualityBtn, weightLp(4, 4));
-        subRow.addView(makePillBtn("应急输 IP", false, v -> showManualIpDialog()), weightLp(4, 4));
-        subRow.addView(makePillBtn("重配钥匙", false, v -> showEditKeyDialog()), weightLp(4, 0));
+        subRow.addView(makeGridBtn("直连 IP", v -> showManualIpDialog()), weightLp(4, 4));
+        subRow.addView(makeGridBtn("重新绑定", v -> showRebindMenuDialog()), weightLp(4, 0));
 
         TextView listHeader = new TextView(this);
-        listHeader.setText("当前在线的 U 盘演讲电脑（点击先验握手，确认畅通再投屏）");
-        listHeader.setTextColor(0xFF8E909A);
-        listHeader.setTextSize(12.5f);
-        listHeader.setPadding(dp(4), dp(24), 0, dp(10));
+        listHeader.setText("ONLINE STAGE COMPUTERS");
+        listHeader.setTextColor(0xFF71717A);
+        listHeader.setTextSize(10.5f);
+        listHeader.setLetterSpacing(0.16f);
+        listHeader.setTypeface(Typeface.MONOSPACE);
+        listHeader.setPadding(dp(4), dp(26), 0, dp(10));
         root.addView(listHeader);
 
         hostListContainer = new LinearLayout(this);
@@ -250,8 +280,56 @@ public class MainActivity extends Activity {
         root.addView(hostListContainer);
 
         setContentView(scroll);
+        handlePairIntentIfPresent(getIntent());
         refreshUI();
         renderHostList();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handlePairIntentIfPresent(intent);
+    }
+
+    private void handlePairIntentIfPresent(Intent intent) {
+        if (intent == null) return;
+        Uri data = intent.getData();
+        if (data == null || !"keywake".equalsIgnoreCase(data.getScheme()) || !"pair".equalsIgnoreCase(data.getHost())) {
+            return;
+        }
+        applyPairUri(data);
+        intent.setData(null);
+    }
+
+    private boolean applyPairUri(Uri data) {
+        if (data == null) return false;
+        String id = data.getQueryParameter("id");
+        String sec = data.getQueryParameter("sec");
+        String portStr = data.getQueryParameter("port");
+        String ips = data.getQueryParameter("ips");
+        String host = data.getQueryParameter("host");
+        String tun = data.getQueryParameter("tun");
+        int port = KeyIdentity.DEFAULT_SERVICE_PORT;
+        if (portStr != null) {
+            try { port = Integer.parseInt(portStr.trim()); } catch (Exception ignored) {}
+        }
+        if (id == null || id.trim().isEmpty() || sec == null || sec.trim().length() < 32) {
+            showInlineBanner("配对链接格式无效，请重新扫码", true);
+            return false;
+        }
+        if (ScreenCastService.isRunning()) {
+            Intent stop = new Intent(this, ScreenCastService.class);
+            stop.setAction(ScreenCastService.ACTION_STOP);
+            startService(stop);
+        }
+        KeyIdentity.save(this, id.trim(), sec.trim(), port);
+        BeaconListener.resetForNewKey(this);
+        BeaconListener.injectPairedHost(id.trim(), host, ips, port, tun);
+        renderHostList();
+        refreshUI();
+        showInlineBanner("已绑定新 U 盘钥匙：" + id.trim() + "（已就绪，可直接投屏）", false);
+        return true;
     }
 
     @Override
@@ -280,12 +358,9 @@ public class MainActivity extends Activity {
 
     private void showInlineBanner(String msg, boolean isError) {
         if (inlineBanner == null || msg == null || msg.isEmpty()) return;
-        inlineBanner.setText((isError ? "✕ " : "● ") + msg);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(isError ? 0xFF3B181A : 0xFF173326);
-        bg.setCornerRadius(dp(14));
-        bg.setStroke(dp(1), isError ? 0x88F21E18 : 0x8839D98A);
-        inlineBanner.setBackground(bg);
+        inlineBanner.setText(msg);
+        inlineBanner.setTextColor(isError ? 0xFFFCA5A5 : 0xFFFAFAFA);
+        inlineBanner.setBackground(makeSurface(0xFF111115, isError ? 0xFFE52521 : 0xFF3F3F46, 10));
         inlineBanner.setVisibility(View.VISIBLE);
         ui.removeCallbacks(hideBannerTask);
         ui.postDelayed(hideBannerTask, 3200L);
@@ -387,6 +462,35 @@ public class MainActivity extends Activity {
             }
         } else if (requestCode == REQ_PICK_FILE && resultCode == RESULT_OK && data != null && data.getData() != null) {
             uploadUriToComputer(data.getData());
+        } else if (requestCode == REQ_IMPORT_KEY && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            importKeyJsonFromUri(data.getData());
+        }
+    }
+
+    private void importKeyJsonFromUri(Uri uri) {
+        try (InputStream is = getContentResolver().openInputStream(uri)) {
+            if (is == null) return;
+            java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = is.read(buf)) > 0) baos.write(buf, 0, n);
+            String raw = baos.toString("UTF-8");
+            KeyIdentity imported = KeyIdentity.importFromJson(this, raw);
+            if (imported == null) {
+                showInlineBanner("所选文件不是有效的 KeyWake key.json", true);
+                return;
+            }
+            if (ScreenCastService.isRunning()) {
+                Intent stop = new Intent(this, ScreenCastService.class);
+                stop.setAction(ScreenCastService.ACTION_STOP);
+                startService(stop);
+            }
+            BeaconListener.resetForNewKey(this);
+            renderHostList();
+            refreshUI();
+            showInlineBanner("已导入并重新绑定 U 盘钥匙：" + imported.keyId, false);
+        } catch (Exception e) {
+            showInlineBanner("导入 key.json 失败：" + e.getMessage(), true);
         }
     }
 
@@ -481,48 +585,53 @@ public class MainActivity extends Activity {
 
         boolean live = ScreenCastService.isRunning() && ScreenCastService.isHandshakeOk();
         if (qualityBtn != null) {
-            qualityBtn.setText("画质：" + ScreenCastService.qualityLabel());
+            qualityBtn.setText("画质 · " + ScreenCastService.qualityLabel());
             int tier = ScreenCastService.getQualityTier();
-            setPillColor(qualityBtn, tier == ScreenCastService.QUALITY_3K ? 0xFF332022 : 0xFF282A32);
+            styleGridBtn(qualityBtn, tier == ScreenCastService.QUALITY_3K);
         }
         if (remoteScaleBtn != null) {
-            remoteScaleBtn.setText("比例：" + ScreenCastService.scaleLabel());
-            setPillColor(remoteScaleBtn, live ? 0xFF282A32 : 0xFF1E2028);
+            remoteScaleBtn.setText("比例 · " + ScreenCastService.scaleLabel());
+            styleGridBtn(remoteScaleBtn, false);
         }
         if (remoteSharpBtn != null) {
             boolean sh = ScreenCastService.isRemoteSharp();
-            remoteSharpBtn.setText(sh ? "✦ 锐化：开" : "✦ 锐化：关");
-            setPillColor(remoteSharpBtn, (live && sh) ? 0xFFF21E18 : (live ? 0xFF282A32 : 0xFF1E2028));
+            remoteSharpBtn.setText(sh ? "锐化 · 开" : "锐化 · 关");
+            styleGridBtn(remoteSharpBtn, live && sh);
         }
         if (remoteFsBtn != null) {
-            setPillColor(remoteFsBtn, live ? 0xFF3A1D20 : 0xFF1E2028);
+            styleGridBtn(remoteFsBtn, false);
         }
         if (remoteSyncBtn != null) {
-            setPillColor(remoteSyncBtn, live ? 0xFF282A32 : 0xFF1E2028);
+            styleGridBtn(remoteSyncBtn, false);
+        }
+        if (presenterBtn != null) {
+            presenterBtn.setText(live ? "进入演讲者模式" : "演讲者模式");
+            styleHeroBtn(presenterBtn, false, live);
         }
         if (remotePanel != null) {
-            remotePanel.setAlpha(live ? 1.0f : 0.45f);
+            remotePanel.setAlpha(live ? 1.0f : 0.38f);
         }
 
         if (probing) return;
 
         if (ScreenCastService.isRunning()) {
             statusText.setText(ScreenCastService.getStatusLine());
-            statusText.setTextColor(live ? 0xFF39D98A : 0xFFF21E18);
-            mainCastBtn.setText("■ 结束本次演讲投屏");
-            setPillColor(mainCastBtn, 0xFF2C2E38);
+            statusText.setTextColor(live ? 0xFFFAFAFA : 0xFFE52521);
+            mainCastBtn.setText("结束投屏");
+            styleDangerBtn(mainCastBtn);
         } else {
             BeaconListener.DiscoveredHost latest = BeaconListener.getLatestHost();
             if (latest != null) {
-                statusText.setTextColor(0xFF39D98A);
-                statusText.setText("● 已就绪（最新 U 盘电脑）：" + latest.host + " (" + latest.ipsCsv + ")");
-                mainCastBtn.setText("● 一键握手并投屏到 " + latest.host);
+                statusText.setTextColor(0xFFD4D4D8);
+                statusText.setText("已就绪 · " + latest.host + " (" + latest.ipsCsv + ")");
+                mainCastBtn.setText("投屏至 " + latest.host);
+                styleHeroBtn(mainCastBtn, true, true);
             } else {
-                statusText.setTextColor(0xFFF21E18);
-                statusText.setText("● 待命中 · 插入 KeyWake U 盘启动电脑端后自动出现");
-                mainCastBtn.setText("● 等待 U 盘电脑上线...");
+                statusText.setTextColor(0xFF71717A);
+                statusText.setText("等待讲台电脑上线 · 插入 U 盘启动后自动发现");
+                mainCastBtn.setText("等待电脑上线");
+                styleHeroBtn(mainCastBtn, false, false);
             }
-            setPillColor(mainCastBtn, 0xFFF21E18);
         }
     }
 
@@ -531,15 +640,12 @@ public class MainActivity extends Activity {
         List<BeaconListener.DiscoveredHost> list = BeaconListener.getLiveHosts();
         if (list.isEmpty()) {
             TextView empty = new TextView(this);
-            empty.setText("暂无在线演讲电脑。\n将 KeyWake U 盘插入任意 Win / Mac 双击启动，此处立刻出现；演讲结束关窗拔盘，自动清零。");
-            empty.setTextColor(0xFF6B6D78);
-            empty.setTextSize(13f);
-            empty.setPadding(dp(16), dp(20), dp(16), dp(20));
-            GradientDrawable bg = new GradientDrawable();
-            bg.setColor(0xFF15161B);
-            bg.setCornerRadius(dp(16));
-            bg.setStroke(dp(1), 0x12FFFFFF);
-            empty.setBackground(bg);
+            empty.setText("暂无在线讲台电脑\n将 KeyWake U 盘插入任意 Win / Mac 双击启动，此处自动出现。");
+            empty.setTextColor(0xFF52525B);
+            empty.setTextSize(12.5f);
+            empty.setLineSpacing(dp(4), 1f);
+            empty.setPadding(dp(18), dp(20), dp(18), dp(20));
+            empty.setBackground(makeSurface(0xFF0A0A0D, 0xFF1C1C21, 14));
             hostListContainer.addView(empty);
             return;
         }
@@ -548,33 +654,30 @@ public class MainActivity extends Activity {
             LinearLayout item = new LinearLayout(this);
             item.setOrientation(LinearLayout.HORIZONTAL);
             item.setGravity(Gravity.CENTER_VERTICAL);
-            item.setPadding(dp(18), dp(16), dp(18), dp(16));
-            GradientDrawable bg = new GradientDrawable();
-            bg.setColor(0xFF1D1E25);
-            bg.setCornerRadius(dp(18));
-            bg.setStroke(dp(1), i == 0 ? 0x5539D98A : 0x22FFFFFF);
-            item.setBackground(bg);
+            item.setPadding(dp(18), dp(15), dp(16), dp(15));
+            item.setBackground(makeSurface(0xFF0C0C0F, i == 0 ? 0xFF3F3F46 : 0xFF1F1F25, 14));
 
             LinearLayout info = new LinearLayout(this);
             info.setOrientation(LinearLayout.VERTICAL);
             TextView name = new TextView(this);
-            String badge = (i == 0 ? "最新 " : "") + h.os.toUpperCase();
-            name.setText("● " + h.host + "  [" + badge + "]");
-            name.setTextColor(0xFFF2F2F5);
-            name.setTextSize(15.5f);
+            String badge = (i == 0 ? "LATEST · " : "") + h.os.toUpperCase();
+            name.setText(h.host + "   " + badge);
+            name.setTextColor(0xFFFAFAFA);
+            name.setTextSize(14.5f);
             name.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
             info.addView(name);
 
             TextView meta = new TextView(this);
-            String tunTag = !h.tunnelUrl.isEmpty() ? " · ✦ 跨网备用就绪" : " · 局域网";
+            String tunTag = !h.tunnelUrl.isEmpty() ? "  ·  跨网通道就绪" : "  ·  局域网";
             meta.setText(h.ipsCsv + ":" + h.port + tunTag);
-            meta.setTextColor(0xFF8E909A);
+            meta.setTextColor(0xFF71717A);
             meta.setTextSize(11.5f);
-            meta.setPadding(0, dp(3), 0, 0);
+            meta.setTypeface(Typeface.MONOSPACE);
+            meta.setPadding(0, dp(4), 0, 0);
             info.addView(meta);
 
             item.addView(info, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-            Button go = makePillBtn("握手投屏", true, v -> {
+            Button go = makeCompactPrimaryBtn("连接", v -> {
                 if (ScreenCastService.isRunning()) {
                     switchCastTarget(h.ipsCsv, h.port, h.tunnelUrl, h.host, h.sessionId);
                 } else {
@@ -594,10 +697,10 @@ public class MainActivity extends Activity {
         EditText input = new EditText(this);
         input.setHint("输入电脑 IP，如：10.151.12.123");
         input.setSingleLine(true);
-        new AlertDialog.Builder(this)
-                .setTitle("应急直连演讲电脑 IP")
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("直连讲台电脑 IP")
                 .setView(input)
-                .setPositiveButton("握手投屏", (d, w) -> {
+                .setPositiveButton("连接投屏", (d, w) -> {
                     String raw = input.getText().toString().trim();
                     if (raw.isEmpty()) return;
                     String ip = raw;
@@ -614,48 +717,170 @@ public class MainActivity extends Activity {
                 .show();
     }
 
+    private void showRebindMenuDialog() {
+        final String[] items = {
+                "扫码绑定新 U 盘（推荐 · 用系统相机扫电脑大屏二维码）",
+                "导入 U 盘 key.json 文件",
+                "粘贴配对链接 / 手动输入钥匙",
+                "解除当前绑定（清空本地钥匙）"
+        };
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("重新绑定 U 盘身份钥匙")
+                .setItems(items, (d, which) -> {
+                    if (which == 0) {
+                        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                                .setTitle("扫码认主步骤")
+                                .setMessage("1. 在电脑端大屏等待页点击「绑定 / 重新绑定平板」显示二维码；\n\n"
+                                        + "2. 直接打开平板自带相机或系统「扫一扫」对准该二维码；\n\n"
+                                        + "3. 点击识别结果自动拉起 KeyWake，1 秒完成永久认主绑定并直连！")
+                                .setPositiveButton("我知道了", null)
+                                .show();
+                    } else if (which == 1) {
+                        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                        i.addCategory(Intent.CATEGORY_OPENABLE);
+                        i.setType("*/*");
+                        startActivityForResult(i, REQ_IMPORT_KEY);
+                    } else if (which == 2) {
+                        showEditKeyDialog();
+                    } else if (which == 3) {
+                        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                                .setTitle("确认解除绑定？")
+                                .setMessage("将清空本机已绑定的 U 盘钥匙，清空后需重新扫码或导入 key.json 才能连接。")
+                                .setPositiveButton("确认解绑", (dd, ww) -> {
+                                    if (ScreenCastService.isRunning()) {
+                                        Intent stop = new Intent(this, ScreenCastService.class);
+                                        stop.setAction(ScreenCastService.ACTION_STOP);
+                                        startService(stop);
+                                    }
+                                    KeyIdentity.clear(this);
+                                    BeaconListener.resetForNewKey(this);
+                                    renderHostList();
+                                    refreshUI();
+                                    showInlineBanner("已解除当前 U 盘绑定，请扫码或导入新 key.json", false);
+                                })
+                                .setNegativeButton("取消", null)
+                                .show();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
     private void showEditKeyDialog() {
         KeyIdentity cur = KeyIdentity.load(this);
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(20), dp(12), dp(20), dp(4));
 
+        EditText uriInput = new EditText(this);
+        uriInput.setHint("直接粘贴 keywake://pair?... 链接（优先）");
+        uriInput.setSingleLine(true);
+        box.addView(uriInput);
+
         EditText idInput = new EditText(this);
-        idInput.setHint("Key ID");
-        idInput.setText(cur.keyId);
+        idInput.setHint("或手动输入 Key ID");
+        idInput.setText(cur.isValid() ? cur.keyId : "");
         box.addView(idInput);
 
         EditText secInput = new EditText(this);
-        secInput.setHint("Secret");
-        secInput.setText(cur.secret);
+        secInput.setHint("或手动输入 Secret");
+        secInput.setText(cur.isValid() ? cur.secret : "");
         box.addView(secInput);
 
-        new AlertDialog.Builder(this)
-                .setTitle("配对 U 盘身份钥匙")
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("粘贴配对链接或手动配置")
                 .setView(box)
-                .setPositiveButton("保存", (d, w) -> {
+                .setPositiveButton("绑定保存", (d, w) -> {
+                    String rawUri = uriInput.getText().toString().trim();
+                    if (rawUri.startsWith("keywake://pair")) {
+                        applyPairUri(Uri.parse(rawUri));
+                        return;
+                    }
                     KeyIdentity.save(this, idInput.getText().toString(), secInput.getText().toString(), cur.port);
+                    BeaconListener.resetForNewKey(this);
+                    renderHostList();
                     refreshUI();
+                    showInlineBanner("已更新并重新绑定钥匙", false);
                 })
                 .setNegativeButton("取消", null)
                 .show();
     }
 
-    private void setPillColor(Button b, int color) {
+    private GradientDrawable makeSurface(int fillColor, int strokeColor, int radiusDp) {
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(color);
-        bg.setCornerRadius(dp(99));
-        b.setBackground(bg);
+        bg.setColor(fillColor);
+        bg.setCornerRadius(dp(radiusDp));
+        if (strokeColor != 0) {
+            bg.setStroke(dp(1), strokeColor);
+        }
+        return bg;
     }
 
-    private Button makePillBtn(String text, boolean red, View.OnClickListener l) {
+    private void styleHeroBtn(Button b, boolean solidWhite, boolean highlightBorder) {
+        if (solidWhite) {
+            b.setBackground(makeSurface(0xFFFAFAFA, 0, 12));
+            b.setTextColor(0xFF09090B);
+        } else {
+            b.setBackground(makeSurface(0xFF141418, highlightBorder ? 0xFFFAFAFA : 0xFF2B2B33, 12));
+            b.setTextColor(0xFFFAFAFA);
+        }
+    }
+
+    private void styleDangerBtn(Button b) {
+        b.setBackground(makeSurface(0xFF180E0F, 0xFFE52521, 12));
+        b.setTextColor(0xFFFCA5A5);
+    }
+
+    private void styleGridBtn(Button b, boolean active) {
+        if (active) {
+            b.setBackground(makeSurface(0xFFFAFAFA, 0, 10));
+            b.setTextColor(0xFF09090B);
+        } else {
+            b.setBackground(makeSurface(0xFF141418, 0xFF24242B, 10));
+            b.setTextColor(0xFFD4D4D8);
+        }
+    }
+
+    private Button makeHeroBtn(String text, boolean solidWhite, View.OnClickListener l) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(14f);
+        b.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        b.setPadding(dp(16), dp(14), dp(16), dp(14));
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        styleHeroBtn(b, solidWhite, false);
+        b.setOnClickListener(l);
+        return b;
+    }
+
+    private Button makeGridBtn(String text, View.OnClickListener l) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(12f);
+        b.setPadding(dp(8), dp(11), dp(8), dp(11));
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        styleGridBtn(b, false);
+        b.setOnClickListener(l);
+        return b;
+    }
+
+    private Button makeCompactPrimaryBtn(String text, View.OnClickListener l) {
         Button b = new Button(this);
         b.setText(text);
         b.setAllCaps(false);
         b.setTextSize(12.5f);
-        b.setTextColor(Color.WHITE);
-        setPillColor(b, red ? 0xFFF21E18 : 0xFF282A32);
-        b.setPadding(dp(10), dp(11), dp(10), dp(11));
+        b.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        b.setTextColor(0xFF09090B);
+        b.setBackground(makeSurface(0xFFFAFAFA, 0, 10));
+        b.setPadding(dp(16), dp(9), dp(16), dp(9));
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
         b.setOnClickListener(l);
         return b;
     }

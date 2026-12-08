@@ -1,0 +1,240 @@
+package com.mai.keywake;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.net.Uri;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+import org.json.JSONArray;
+
+/**
+ * 零第三方依赖演讲稿解析与持久化引擎：
+ * 1. 直接解析 .pptx 压缩包内的 ppt/slides/_rels/slideN.xml.rels 与 ppt/notesSlides/notesSlideM.xml，
+ *    按真实幻灯片页码精准提取每一页的演讲者备注；
+ * 2. 支持导入 .md / .txt 演讲稿（自动按 --- / === / 标题分页）；
+ * 3. 自动持久化保存至 SharedPreferences，答辩中途切换或重进不丢稿。
+ */
+public final class PresenterNotesParser {
+
+    private static final String PREF_NAME = "keywake_presenter_notes";
+    private static final String KEY_NOTES_JSON = "notes_json";
+    private static final String KEY_FONT_SIZE = "font_size";
+    private static final String KEY_SOURCE_NAME = "source_name";
+
+    private static final Pattern SLIDE_REL_NAME = Pattern.compile("^ppt/slides/_rels/slide(\\d+)\\.xml\\.rels$");
+    private static final Pattern TARGET_NOTES = Pattern.compile("Target=\"([^\"]*notesSlides/notesSlide\\d+\\.xml)\"");
+    private static final Pattern NOTES_FILE_NAME = Pattern.compile("^ppt/notesSlides/(notesSlide\\d+\\.xml)$");
+    private static final Pattern XML_PARAGRAPH = Pattern.compile("<a:p\\b[^>]*>(.*?)</a:p>", Pattern.DOTALL);
+    private static final Pattern XML_TEXT = Pattern.compile("<a:t\\b[^>]*>(.*?)</a:t>", Pattern.DOTALL);
+    private static final Pattern XML_SLDNUM_FIELD = Pattern.compile("<a:fld\\b[^>]*type=\"slidenum\"[^>]*>.*?</a:fld>", Pattern.DOTALL);
+
+    private PresenterNotesParser() {}
+
+    /** 根据文件扩展名或内容自动解析讲稿列表（按页索引 0..N-1） */
+    public static List<String> parseFromUri(Context ctx, Uri uri, String displayName) throws Exception {
+        String lower = displayName == null ? "" : displayName.toLowerCase();
+        if (lower.endsWith(".pptx")) {
+            return parsePptxNotes(ctx, uri);
+        }
+        String text = readAllUtf8(ctx, uri);
+        return parsePlainOrMarkdown(text);
+    }
+
+    /**
+     * 零依赖解析 .pptx 文件中的所有演讲者备注：
+     * - 通过 slideN.xml.rels 找到对应 notesSlideM.xml 的真实映射关系；
+     * - 自动过滤幻灯片页码占位符（slidenum），保留自然段落换行。
+     */
+    public static List<String> parsePptxNotes(Context ctx, Uri uri) throws Exception {
+        Map<Integer, String> slideToNotesFile = new TreeMap<>();
+        Map<String, String> notesXmlByFile = new HashMap<>();
+        int maxSlideIdx = 0;
+
+        try (InputStream is = ctx.getContentResolver().openInputStream(uri);
+             ZipInputStream zis = new ZipInputStream(is)) {
+            ZipEntry entry;
+            while ((entry = zis.getNextEntry()) != null) {
+                String name = entry.getName();
+                if (name.startsWith("ppt/slides/slide") && name.endsWith(".xml")) {
+                    String numStr = name.substring("ppt/slides/slide".length(), name.length() - 4);
+                    try {
+                        int idx = Integer.parseInt(numStr);
+                        if (idx > maxSlideIdx) maxSlideIdx = idx;
+                    } catch (NumberFormatException ignored) {}
+                } else {
+                    Matcher relM = SLIDE_REL_NAME.matcher(name);
+                    if (relM.matches()) {
+                        int slideIdx = Integer.parseInt(relM.group(1));
+                        if (slideIdx > maxSlideIdx) maxSlideIdx = slideIdx;
+                        String xml = readZipEntryUtf8(zis);
+                        Matcher tm = TARGET_NOTES.matcher(xml);
+                        if (tm.find()) {
+                            String target = tm.group(1);
+                            int slash = target.lastIndexOf('/');
+                            String fileName = slash >= 0 ? target.substring(slash + 1) : target;
+                            slideToNotesFile.put(slideIdx, fileName);
+                        }
+                    } else {
+                        Matcher nm = NOTES_FILE_NAME.matcher(name);
+                        if (nm.matches()) {
+                            notesXmlByFile.put(nm.group(1), readZipEntryUtf8(zis));
+                        }
+                    }
+                }
+                zis.closeEntry();
+            }
+        }
+
+        if (maxSlideIdx <= 0) {
+            maxSlideIdx = notesXmlByFile.size();
+        }
+        List<String> result = new ArrayList<>();
+        for (int i = 1; i <= maxSlideIdx; i++) {
+            String notesFile = slideToNotesFile.get(i);
+            if (notesFile == null) {
+                notesFile = "notesSlide" + i + ".xml";
+            }
+            String xml = notesXmlByFile.get(notesFile);
+            result.add(xml != null ? extractNotesText(xml) : "");
+        }
+        return result;
+    }
+
+    private static String extractNotesText(String xml) {
+        if (xml == null || xml.isEmpty()) return "";
+        // 移除 PPTX 备注页右下角自动插入的页码占位字段
+        String cleaned = XML_SLDNUM_FIELD.matcher(xml).replaceAll("");
+        StringBuilder sb = new StringBuilder();
+        Matcher pm = XML_PARAGRAPH.matcher(cleaned);
+        while (pm.find()) {
+            String pBody = pm.group(1);
+            StringBuilder line = new StringBuilder();
+            Matcher tm = XML_TEXT.matcher(pBody);
+            while (tm.find()) {
+                line.append(unescapeXml(tm.group(1)));
+            }
+            String lineStr = line.toString().trim();
+            if (!lineStr.isEmpty()) {
+                if (sb.length() > 0) sb.append("\n");
+                sb.append(lineStr);
+            }
+        }
+        return sb.toString().trim();
+    }
+
+    /** 解析 Markdown / 纯文本讲稿（支持 --- 或 === 或 # 第X页 分页） */
+    public static List<String> parsePlainOrMarkdown(String raw) {
+        List<String> pages = new ArrayList<>();
+        if (raw == null || raw.trim().isEmpty()) return pages;
+        String normalized = raw.replace("\r\n", "\n").replace("\r", "\n");
+
+        // 优先按 --- 或 === 分隔线分页
+        String[] blocks = normalized.split("(?m)^\\s*(?:---+|=+)\\s*$");
+        if (blocks.length > 1) {
+            for (String b : blocks) {
+                String t = b.trim();
+                if (!t.isEmpty()) pages.add(t);
+            }
+            return pages;
+        }
+
+        // 其次按二级/一级标题分页（如 # 第1页 / ## 封面）
+        String[] headingBlocks = normalized.split("(?m)(?=^#{1,2}\\s+)");
+        if (headingBlocks.length > 1) {
+            for (String b : headingBlocks) {
+                String t = b.trim();
+                if (!t.isEmpty()) pages.add(t);
+            }
+            return pages;
+        }
+
+        // 无显式分隔符时作为单页讲稿
+        pages.add(normalized.trim());
+        return pages;
+    }
+
+    public static void saveNotes(Context ctx, List<String> notes, String sourceName) {
+        JSONArray arr = new JSONArray();
+        if (notes != null) {
+            for (String s : notes) arr.put(s == null ? "" : s);
+        }
+        SharedPreferences sp = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+        sp.edit()
+                .putString(KEY_NOTES_JSON, arr.toString())
+                .putString(KEY_SOURCE_NAME, sourceName == null ? "" : sourceName)
+                .apply();
+    }
+
+    public static List<String> loadNotes(Context ctx) {
+        List<String> list = new ArrayList<>();
+        SharedPreferences sp = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+        String json = sp.getString(KEY_NOTES_JSON, "");
+        if (json == null || json.isEmpty()) return list;
+        try {
+            JSONArray arr = new JSONArray(json);
+            for (int i = 0; i < arr.length(); i++) {
+                list.add(arr.optString(i, ""));
+            }
+        } catch (Exception ignored) {
+        }
+        return list;
+    }
+
+    public static String loadSourceName(Context ctx) {
+        return ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_SOURCE_NAME, "");
+    }
+
+    public static float loadFontSize(Context ctx) {
+        return ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                .getFloat(KEY_FONT_SIZE, 20f);
+    }
+
+    public static void saveFontSize(Context ctx, float spSize) {
+        ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putFloat(KEY_FONT_SIZE, spSize)
+                .apply();
+    }
+
+    private static String readZipEntryUtf8(ZipInputStream zis) throws Exception {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = zis.read(buf)) > 0) {
+            baos.write(buf, 0, n);
+        }
+        return baos.toString(StandardCharsets.UTF_8.name());
+    }
+
+    private static String readAllUtf8(Context ctx, Uri uri) throws Exception {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (InputStream is = ctx.getContentResolver().openInputStream(uri)) {
+            byte[] buf = new byte[8192];
+            int n;
+            while (is != null && (n = is.read(buf)) > 0) {
+                baos.write(buf, 0, n);
+            }
+        }
+        return baos.toString(StandardCharsets.UTF_8.name());
+    }
+
+    private static String unescapeXml(String s) {
+        if (s == null || s.isEmpty()) return "";
+        return s.replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&apos;", "'");
+    }
+}
