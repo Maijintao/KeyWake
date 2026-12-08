@@ -6,11 +6,16 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.media.projection.MediaProjectionConfig;
 import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
@@ -18,12 +23,16 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.OpenableColumns;
+import android.text.Editable;
+import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -32,7 +41,11 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * KeyWake v0.7 主页：
@@ -48,7 +61,7 @@ public class MainActivity extends Activity {
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private TextView keyIdText, statusText, inlineBanner;
-    private Button mainCastBtn, presenterBtn, unbindBtn, sendFileBtn, qualityBtn;
+    private Button mainCastBtn, openAppBtn, presenterBtn, unbindBtn, sendFileBtn, qualityBtn;
     private Button remoteFsBtn, remoteScaleBtn, remoteSharpBtn, remoteSyncBtn;
     private LinearLayout remotePanel, hostListContainer;
     private long lastSeenBannerSeq = 0L;
@@ -195,7 +208,7 @@ public class MainActivity extends Activity {
         statusText.setLineSpacing(dp(3), 1f);
         card.addView(statusText);
 
-        // 核心双操作行：主操作（纯白黑字） + 演讲者模式（黑底白边）
+        // 核心三操作行：全屏投屏/结束投屏（纯白黑字） + 打开应用（自绘黑底白字选择器） + 演讲者模式（黑底白边）
         LinearLayout heroRow = new LinearLayout(this);
         heroRow.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams heroLp = new LinearLayout.LayoutParams(
@@ -217,12 +230,15 @@ public class MainActivity extends Activity {
                 }
             }
         });
-        heroRow.addView(mainCastBtn, weightLp(0, 5));
+        heroRow.addView(mainCastBtn, weightLp(0, 4));
+
+        openAppBtn = makeHeroBtn("打开应用", false, v -> showAppLauncherDialog());
+        heroRow.addView(openAppBtn, weightLp(4, 4));
 
         presenterBtn = makeHeroBtn("演讲者模式", false, v -> {
             startActivity(new Intent(this, PresenterActivity.class));
         });
-        heroRow.addView(presenterBtn, weightLp(5, 0));
+        heroRow.addView(presenterBtn, weightLp(4, 0));
 
         // 极细分割线
         View divider = new View(this);
@@ -411,7 +427,7 @@ public class MainActivity extends Activity {
 
     /**
      * 核心防盲区设计：先真实并发探测内网直连/跨网反代并拿到电脑 200 OK 握手确认，
-     * 100% 确认连通后再弹出系统录屏框！若连不上直接报错，绝不会在单应用投屏时莫名跳进 App！
+     * 100% 确认连通后再请求默认全屏授权，整场答辩只需确认一次。
      */
     private void preVerifyThenRequestCast(String ipsCsv, int port, String tunnelUrl, String hostName, String sessionId) {
         if (probing) return;
@@ -440,8 +456,8 @@ public class MainActivity extends Activity {
                                 ? ("反向内网穿透(免改防火墙) · " + pr.rttMs + "ms")
                                 : ("内网直连 " + pr.bestIp + " · " + pr.rttMs + "ms"));
                 statusText.setTextColor(0xFF39D98A);
-                statusText.setText("● 握手已确认 [" + routeTip + "]，请在弹窗中选择投屏内容");
-                showInlineBanner("已连通 " + resolvedHost + " [" + routeTip + "]，确认即可开投", false);
+                statusText.setText("● 握手已确认 [" + routeTip + "]，确认即可全屏投屏");
+                showInlineBanner("已连通 " + resolvedHost + " [" + routeTip + "]，确认即可全屏开投", false);
 
                 pendingIp = pr.viaTunnel ? "" : pr.bestIp;
                 pendingPort = pr.port;
@@ -450,12 +466,23 @@ public class MainActivity extends Activity {
                 pendingSessionId = resolvedSid;
                 pendingRouteMode = pr.routeMode;
 
-                MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
-                if (mpm != null) {
-                    startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJ);
-                }
+                launchDefaultDisplayProjection();
             });
         }, "KeyWake-PreVerify").start();
+    }
+
+    /** Android 14+ 直接锁定默认全屏授权，跳过「单个应用/整个屏幕」系统下拉选择 */
+    private void launchDefaultDisplayProjection() {
+        MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+        if (mpm == null) return;
+        Intent captureIntent;
+        if (Build.VERSION.SDK_INT >= 34) {
+            captureIntent = mpm.createScreenCaptureIntent(
+                    MediaProjectionConfig.createConfigForDefaultDisplay());
+        } else {
+            captureIntent = mpm.createScreenCaptureIntent();
+        }
+        startActivityForResult(captureIntent, REQ_MEDIA_PROJ);
     }
 
     private void switchCastTarget(String ipsCsv, int port, String tunnelUrl, String hostName, String sessionId) {
@@ -637,6 +664,10 @@ public class MainActivity extends Activity {
         }
         if (remoteSyncBtn != null) {
             styleGridBtn(remoteSyncBtn, false);
+        }
+        if (openAppBtn != null) {
+            openAppBtn.setText("打开应用");
+            styleHeroBtn(openAppBtn, false, live);
         }
         if (presenterBtn != null) {
             presenterBtn.setText(live ? "进入演讲者模式" : "演讲者模式");
@@ -969,6 +1000,277 @@ public class MainActivity extends Activity {
         btnRow.addView(delBtn, weightLp(5, 0));
 
         dlg.show();
+    }
+
+    private static final class LaunchableApp {
+        final String packageName;
+        final String label;
+        final Drawable icon;
+        final int recentRank;
+
+        LaunchableApp(String packageName, String label, Drawable icon, int recentRank) {
+            this.packageName = packageName;
+            this.label = label;
+            this.icon = icon;
+            this.recentRank = recentRank;
+        }
+    }
+
+    private List<String> loadRecentAppPackages() {
+        SharedPreferences sp = getSharedPreferences("keywake_recent_apps", MODE_PRIVATE);
+        String raw = sp.getString("pkgs", "");
+        List<String> out = new ArrayList<>();
+        if (raw == null || raw.isEmpty()) return out;
+        for (String p : raw.split(",")) {
+            String t = p.trim();
+            if (!t.isEmpty() && !out.contains(t)) out.add(t);
+        }
+        return out;
+    }
+
+    private void recordRecentAppPackage(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return;
+        List<String> list = loadRecentAppPackages();
+        list.remove(pkg);
+        list.add(0, pkg);
+        if (list.size() > 12) list = list.subList(0, 12);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < list.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append(list.get(i));
+        }
+        getSharedPreferences("keywake_recent_apps", MODE_PRIVATE)
+                .edit().putString("pkgs", sb.toString()).apply();
+    }
+
+    /** 自绘剧场风纯黑底白字「打开应用」选择器：零系统弹窗，切入即解除隐私黑屏，切回即自动遮罩 */
+    private void showAppLauncherDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+
+        // 顶部标题栏
+        LinearLayout headRow = new LinearLayout(this);
+        headRow.setOrientation(LinearLayout.HORIZONTAL);
+        headRow.setGravity(Gravity.CENTER_VERTICAL);
+        box.addView(headRow, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+        headRow.addView(titleCol, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView kicker = new TextView(this);
+        kicker.setText("APP LAUNCHER");
+        kicker.setTextColor(0xFF71717A);
+        kicker.setTextSize(10.5f);
+        kicker.setLetterSpacing(0.2f);
+        kicker.setTypeface(Typeface.MONOSPACE);
+        titleCol.addView(kicker);
+
+        TextView title = new TextView(this);
+        title.setText("选择要展示的应用");
+        title.setTextColor(0xFFFAFAFA);
+        title.setTextSize(19f);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        title.setPadding(0, dp(4), 0, 0);
+        titleCol.addView(title);
+
+        Dialog dlg = new Dialog(this);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        Button closeBtn = new Button(this);
+        closeBtn.setText("关闭");
+        closeBtn.setAllCaps(false);
+        closeBtn.setTextSize(12f);
+        closeBtn.setTextColor(0xFFD4D4D8);
+        closeBtn.setBackground(makeSurface(0xFF141418, 0xFF27272E, 9));
+        closeBtn.setPadding(dp(14), dp(7), dp(14), dp(7));
+        closeBtn.setMinHeight(0);
+        closeBtn.setMinimumHeight(0);
+        closeBtn.setMinWidth(0);
+        closeBtn.setMinimumWidth(0);
+        closeBtn.setOnClickListener(v -> dlg.dismiss());
+        headRow.addView(closeBtn);
+
+        TextView tip = new TextView(this);
+        boolean live = ScreenCastService.isRunning() && ScreenCastService.isHandshakeOk();
+        tip.setText(live
+                ? "切入应用后大屏自动解除隐私遮罩，滑回 KeyWake 瞬间恢复黑屏"
+                : "提示：当前尚未连接电脑，建议先点「投屏至电脑」后再切入展示");
+        tip.setTextColor(live ? 0xFF8E8E93 : 0xFFFCA5A5);
+        tip.setTextSize(12f);
+        tip.setPadding(0, dp(8), 0, dp(14));
+        box.addView(tip);
+
+        EditText searchInput = makeDarkInput("搜索应用名称...", false);
+        searchInput.setTypeface(Typeface.DEFAULT);
+        LinearLayout.LayoutParams searchLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        searchLp.bottomMargin = dp(14);
+        box.addView(searchInput, searchLp);
+
+        // 应用网格滚动容器
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+        int dlgW = Math.min(screenW - dp(40), dp(560));
+        int cols = dlgW >= dp(440) ? 4 : 3;
+        int listMaxH = Math.min(dp(380), (int) (screenH * 0.54f));
+
+        ScrollView gridScroll = new ScrollView(this);
+        gridScroll.setVerticalScrollBarEnabled(false);
+        LinearLayout gridHost = new LinearLayout(this);
+        gridHost.setOrientation(LinearLayout.VERTICAL);
+        gridScroll.addView(gridHost, new ScrollView.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        box.addView(gridScroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, listMaxH));
+
+        TextView loadingTv = new TextView(this);
+        loadingTv.setText("正在读取已安装应用...");
+        loadingTv.setTextColor(0xFF71717A);
+        loadingTv.setTextSize(13f);
+        loadingTv.setGravity(Gravity.CENTER);
+        loadingTv.setPadding(0, dp(48), 0, dp(48));
+        gridHost.addView(loadingTv, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        box.setBackground(makeSurface(0xFF0A0A0D, 0xFF27272E, 18));
+        box.setPadding(dp(22), dp(22), dp(22), dp(20));
+        dlg.setContentView(box);
+        Window win = dlg.getWindow();
+        if (win != null) {
+            win.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            win.setDimAmount(0.78f);
+            win.setLayout(dlgW, WindowManager.LayoutParams.WRAP_CONTENT);
+        }
+
+        final List<LaunchableApp> allApps = new ArrayList<>();
+        final Runnable renderGrid = () -> {
+            gridHost.removeAllViews();
+            String q = searchInput.getText().toString().trim().toLowerCase();
+            List<LaunchableApp> filtered = new ArrayList<>();
+            for (LaunchableApp app : allApps) {
+                if (q.isEmpty()
+                        || app.label.toLowerCase().contains(q)
+                        || app.packageName.toLowerCase().contains(q)) {
+                    filtered.add(app);
+                }
+            }
+            if (filtered.isEmpty()) {
+                TextView emptyTv = new TextView(this);
+                emptyTv.setText(allApps.isEmpty() ? "未找到可启动的应用" : "没有匹配的应用");
+                emptyTv.setTextColor(0xFF52525B);
+                emptyTv.setTextSize(13f);
+                emptyTv.setGravity(Gravity.CENTER);
+                emptyTv.setPadding(0, dp(48), 0, dp(48));
+                gridHost.addView(emptyTv, new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+                return;
+            }
+            for (int i = 0; i < filtered.size(); i += cols) {
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                rowLp.bottomMargin = dp(8);
+                gridHost.addView(row, rowLp);
+
+                for (int c = 0; c < cols; c++) {
+                    int idx = i + c;
+                    if (idx < filtered.size()) {
+                        LaunchableApp app = filtered.get(idx);
+                        LinearLayout cell = new LinearLayout(this);
+                        cell.setOrientation(LinearLayout.VERTICAL);
+                        cell.setGravity(Gravity.CENTER_HORIZONTAL);
+                        cell.setPadding(dp(8), dp(12), dp(8), dp(10));
+                        cell.setBackground(makeSurface(
+                                0xFF121216,
+                                app.recentRank < 1000 ? 0xFF3F3F46 : 0xFF202026,
+                                12));
+                        cell.setClickable(true);
+                        cell.setFocusable(true);
+                        cell.setOnClickListener(v -> {
+                            Intent launch = getPackageManager().getLaunchIntentForPackage(app.packageName);
+                            if (launch == null) {
+                                showInlineBanner("无法启动 " + app.label, true);
+                                return;
+                            }
+                            recordRecentAppPackage(app.packageName);
+                            dlg.dismiss();
+                            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+                            try {
+                                startActivity(launch);
+                            } catch (Exception e) {
+                                showInlineBanner("打开应用失败：" + e.getMessage(), true);
+                            }
+                        });
+
+                        ImageView iv = new ImageView(this);
+                        iv.setImageDrawable(app.icon);
+                        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                        cell.addView(iv, new LinearLayout.LayoutParams(dp(42), dp(42)));
+
+                        TextView nameTv = new TextView(this);
+                        nameTv.setText(app.label);
+                        nameTv.setTextColor(0xFFE4E4E7);
+                        nameTv.setTextSize(11.5f);
+                        nameTv.setGravity(Gravity.CENTER);
+                        nameTv.setSingleLine(true);
+                        nameTv.setEllipsize(TextUtils.TruncateAt.END);
+                        nameTv.setPadding(0, dp(8), 0, 0);
+                        cell.addView(nameTv, new LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+                        row.addView(cell, weightLp(c == 0 ? 0 : 4, c == cols - 1 ? 0 : 4));
+                    } else {
+                        View spacer = new View(this);
+                        row.addView(spacer, weightLp(c == 0 ? 0 : 4, c == cols - 1 ? 0 : 4));
+                    }
+                }
+            }
+        };
+
+        searchInput.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                renderGrid.run();
+            }
+            @Override public void afterTextChanged(Editable s) {}
+        });
+
+        dlg.show();
+
+        // 后台异步加载应用列表与图标，保持弹窗秒开流畅
+        new Thread(() -> {
+            PackageManager pm = getPackageManager();
+            Intent query = new Intent(Intent.ACTION_MAIN, null);
+            query.addCategory(Intent.CATEGORY_LAUNCHER);
+            List<ResolveInfo> infos = pm.queryIntentActivities(query, 0);
+            List<String> recent = loadRecentAppPackages();
+            Map<String, LaunchableApp> dedup = new HashMap<>();
+            String myPkg = getPackageName();
+            for (ResolveInfo ri : infos) {
+                if (ri.activityInfo == null) continue;
+                String pkg = ri.activityInfo.packageName;
+                if (pkg == null || pkg.equals(myPkg) || dedup.containsKey(pkg)) continue;
+                CharSequence cs = ri.loadLabel(pm);
+                String label = cs != null && cs.length() > 0 ? cs.toString().trim() : pkg;
+                Drawable icon = ri.loadIcon(pm);
+                int rank = recent.indexOf(pkg);
+                dedup.put(pkg, new LaunchableApp(pkg, label, icon, rank >= 0 ? rank : 10000));
+            }
+            List<LaunchableApp> sorted = new ArrayList<>(dedup.values());
+            Collections.sort(sorted, (a, b) -> {
+                if (a.recentRank != b.recentRank) return Integer.compare(a.recentRank, b.recentRank);
+                return a.label.compareToIgnoreCase(b.label);
+            });
+            ui.post(() -> {
+                if (!dlg.isShowing()) return;
+                allApps.clear();
+                allApps.addAll(sorted);
+                renderGrid.run();
+            });
+        }, "KeyWake-LoadApps").start();
     }
 
     private void executePairBy6DigitCode(String code) {

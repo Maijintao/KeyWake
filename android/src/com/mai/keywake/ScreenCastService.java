@@ -55,6 +55,7 @@ public class ScreenCastService extends Service {
 
     public static final String ACTION_START = "com.mai.keywake.CAST_START";
     public static final String ACTION_STOP = "com.mai.keywake.CAST_STOP";
+    public static final String ACTION_SWITCH_PROJECTION = "com.mai.keywake.SWITCH_PROJECTION";
     public static final String ACTION_CONNECT_HOST = "com.mai.keywake.CONNECT_HOST";
     public static final String ACTION_SWITCH_QUALITY = "com.mai.keywake.SWITCH_QUALITY";
     public static final String ACTION_REMOTE_CMD = "com.mai.keywake.REMOTE_CMD";
@@ -687,6 +688,44 @@ public class ScreenCastService extends Service {
             }
             return START_STICKY;
         }
+        if (ACTION_SWITCH_PROJECTION.equals(act)) {
+            int resultCode = intent.getIntExtra("result_code", 0);
+            Intent resultData = intent.getParcelableExtra("result_data");
+            if (!sRunning || resultData == null) return START_STICKY;
+            try {
+                MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+                MediaProjection newProj = mpm != null ? mpm.getMediaProjection(resultCode, resultData) : null;
+                if (newProj == null) {
+                    toastUi("切换投屏授权失败，请重试");
+                    return START_STICKY;
+                }
+                MediaProjection oldProj;
+                synchronized (pipelineLock) {
+                    if (virtualDisplay != null) {
+                        try { virtualDisplay.release(); } catch (Exception ignored) {}
+                        virtualDisplay = null;
+                    }
+                    oldProj = mediaProjection;
+                    mediaProjection = newProj;
+                }
+                final MediaProjection boundProj = newProj;
+                newProj.registerCallback(new MediaProjection.Callback() {
+                    @Override
+                    public void onStop() {
+                        if (mediaProjection == boundProj) {
+                            stopAllAndFinish("系统已终止投屏会话");
+                        }
+                    }
+                }, mainHandler);
+                reconfigureEncoderInPlace();
+                try { if (oldProj != null) oldProj.stop(); } catch (Exception ignored) {}
+                refreshLiveStatusLine();
+                broadcastUiRefresh();
+            } catch (Exception e) {
+                toastUi("切换投屏源失败：" + e.getMessage());
+            }
+            return START_STICKY;
+        }
         if (ACTION_START.equals(act)) {
             int resultCode = intent.getIntExtra("result_code", 0);
             Intent resultData = intent.getParcelableExtra("result_data");
@@ -707,10 +746,13 @@ public class ScreenCastService extends Service {
                     stopAllAndFinish("录屏授权失败");
                     return START_NOT_STICKY;
                 }
-                mediaProjection.registerCallback(new MediaProjection.Callback() {
+                final MediaProjection boundProj = mediaProjection;
+                boundProj.registerCallback(new MediaProjection.Callback() {
                     @Override
                     public void onStop() {
-                        stopAllAndFinish("系统已终止投屏会话");
+                        if (mediaProjection == boundProj) {
+                            stopAllAndFinish("系统已终止投屏会话");
+                        }
                     }
                 }, mainHandler);
 
