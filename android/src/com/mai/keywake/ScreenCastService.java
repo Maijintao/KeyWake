@@ -69,6 +69,7 @@ public class ScreenCastService extends Service {
     private static volatile boolean sStageMode = false;
     private static volatile StageDisplayListener sStageListener = null;
     private static volatile boolean sRemoteCrop = false;
+    private static volatile boolean sMainUiVisible = false;
 
     public static final int QUALITY_3K = 0;   // 原生 3K (2520x1680 / 18Mbps / 60fps)
     public static final int QUALITY_2K = 1;   // 2K 丝滑 (1920x1280 / 12Mbps / 60fps)
@@ -461,6 +462,29 @@ public class ScreenCastService extends Service {
     public static boolean isStageMode() { return sStageMode; }
 
     /**
+     * 控制台隐私遮罩联动：
+     * - 当平板停留在 KeyWake 主控页时（visible=true 且未在副屏演讲者模式），通知电脑大屏切为黑底白字 WAITING FOR SIGNAL 遮挡主控界面；
+     * - 当用户退出主页（切回桌面 / 打开其他 App / 进入演讲者模式）时立即解除遮罩！
+     */
+    public static void setMainUiVisible(boolean visible) {
+        sMainUiVisible = visible;
+        ScreenCastService svc = sInstance;
+        if (svc == null || !sRunning || !sHandshakeOk) return;
+        boolean shouldMask = visible && !sStageMode;
+        svc.sendStandbyCmdInternal(shouldMask);
+    }
+
+    private void sendStandbyCmdInternal(boolean active) {
+        WsClient c = wsClient;
+        if (c == null || !c.isConnected() || !sHandshakeOk) return;
+        new Thread(() -> {
+            try {
+                c.sendText("{\"type\":\"remote_cmd\",\"cmd\":\"standby\",\"active\":" + active + "}");
+            } catch (Exception ignored) {}
+        }, "KeyWake-StandbyCmd").start();
+    }
+
+    /**
      * 切换编码器输入源：
      * - enabled=true：启用独立 16:9 满血虚拟副屏（Presentation），平板可自由展示演讲稿而大屏只显示纯 16:9 2K/3K 幻灯片；
      * - enabled=false：无缝切回系统 MediaProjection 镜像，用于外部 App（如 Notion / WPS）分屏协同投屏。
@@ -484,7 +508,10 @@ public class ScreenCastService extends Service {
         new Thread(() -> {
             svc.reconfigureEncoderInPlace();
             if (enabled) {
+                svc.sendStandbyCmdInternal(false);
                 svc.sendCropCmdInternal(false, 0f, 0f, 1f, 1f, "");
+            } else if (sMainUiVisible) {
+                svc.sendStandbyCmdInternal(true);
             }
             if (sHandshakeOk) {
                 svc.refreshLiveStatusLine();
@@ -975,6 +1002,10 @@ public class ScreenCastService extends Service {
                 byte[] cfg = lastConfigPacket;
                 if (cfg != null) {
                     try { client.sendBinary(cfg, 0, cfg.length); } catch (Exception ignored) {}
+                }
+                // 握手完成瞬间同步控制台隐私遮罩态：若平板还停在 KeyWake 主控页，立即遮挡为 WAITING FOR SIGNAL（0 秒露控！）
+                if (sMainUiVisible && !sStageMode) {
+                    try { client.sendText("{\"type\":\"remote_cmd\",\"cmd\":\"standby\",\"active\":true}"); } catch (Exception ignored) {}
                 }
                 requestSyncFrame();
                 refreshLiveStatusLine();

@@ -335,6 +335,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        ScreenCastService.setMainUiVisible(true);
         IntentFilter f = new IntentFilter(ScreenCastService.ACTION_STATE_CHANGED);
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(castStateReceiver, f, Context.RECEIVER_NOT_EXPORTED);
@@ -354,6 +355,13 @@ public class MainActivity extends Activity {
         try { unregisterReceiver(castStateReceiver); } catch (Exception ignored) {}
         BeaconListener.removeListener(hostCallback);
         ui.removeCallbacks(refreshTicker);
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        // 离开 KeyWake 主控页（返回桌面 / 打开其他 App / 进入演讲者模式）时，自动解除电脑大屏遮罩！
+        ScreenCastService.setMainUiVisible(false);
     }
 
     private void showInlineBanner(String msg, boolean isError) {

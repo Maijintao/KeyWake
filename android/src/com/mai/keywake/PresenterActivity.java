@@ -161,7 +161,8 @@ public class PresenterActivity extends Activity {
         refreshCastPill();
 
         if (ScreenCastService.isRunning()) {
-            // 演讲者模式自动将电脑大屏切为 0=完整满屏（contain），彻底避免 16:10 屏幕 cover 模式裁掉 16:9 PPT 左右边缘！
+            // 进入演讲者模式立刻解除主控页隐私遮罩，并将电脑大屏切为 0=完整满屏（contain）
+            ScreenCastService.setMainUiVisible(false);
             ScreenCastService.setRemoteScaleDirect(0);
             ScreenCastService.sendCropCmd(false, 0f, 0f, 1f, 1f, "");
             ScreenCastService.setStageMode(true, stageListener);

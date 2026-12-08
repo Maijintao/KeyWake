@@ -207,6 +207,7 @@ func StartCloudSignaler(ctx context.Context, cfg *identity.KeyConfig, sessionID 
 		req.Header.Set("Title", "kw")
 		resp, err := client.Do(req)
 		if err != nil {
+			log.Printf("[KeyWake-Diag] 云信令推送失败 (ntfy.sh): %v", err)
 			return
 		}
 		_ = resp.Body.Close()

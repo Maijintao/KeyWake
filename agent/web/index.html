@@ -37,9 +37,19 @@ html, body {
 
 #htmlStage {
   position: fixed; inset: 0; width: 100vw; height: 100vh;
-  border: none; background: #000; z-index: 12; display: none;
+  border: none; background: #000; z-index: 16; display: none;
 }
 #htmlStage.active { display: block; }
+#standbyCurtain {
+  position: fixed; inset: 0; z-index: 14; display: flex;
+  align-items: center; justify-content: center; background: #000000;
+  opacity: 0; pointer-events: none; transition: opacity 0.16s ease;
+}
+#standbyCurtain.active { opacity: 1; }
+.standby-text {
+  font-size: 30px; font-weight: 600; letter-spacing: 0.28em; text-indent: 0.28em;
+  color: #FAFAFA; text-align: center;
+}
 #laserDot {
   position: fixed; z-index: 22; pointer-events: none; display: none;
   width: 22px; height: 22px; margin-left: -11px; margin-top: -11px;
@@ -156,6 +166,7 @@ html, body {
   <canvas id="canvas2d" class="vcanvas mode-cover"></canvas>
   <canvas id="canvasGL" class="vcanvas mode-cover hidden"></canvas>
 </div>
+<div id="standbyCurtain"><div class="standby-text">WAITING FOR SIGNAL</div></div>
 <iframe id="htmlStage" sandbox="allow-scripts allow-same-origin allow-forms allow-popups"></iframe>
 <div id="laserDot"></div>
 
@@ -571,14 +582,28 @@ function handleRemoteCmd(msg) {
     stepNativeHtmlStage((msg.dir || 1) > 0);
   } else if (cmd === 'laser') {
     updateLaserDot(msg.x, msg.y);
+  } else if (cmd === 'standby') {
+    setStandbyCurtain(!!msg.active);
   }
 }
 
 const htmlStageEl = document.getElementById('htmlStage');
 const laserDotEl = document.getElementById('laserDot');
+const standbyCurtainEl = document.getElementById('standbyCurtain');
+
+function setStandbyCurtain(active) {
+  if (!standbyCurtainEl) return;
+  if (active) {
+    waitingEl.classList.add('hidden');
+    standbyCurtainEl.classList.add('active');
+  } else {
+    standbyCurtainEl.classList.remove('active');
+  }
+}
 
 function openNativeHtmlStage(rev) {
   waitingEl.classList.add('hidden');
+  setStandbyCurtain(false);
   htmlStageEl.src = '/api/presenter/html?token=' + encodeURIComponent(TOKEN) + '&rev=' + encodeURIComponent(rev);
   htmlStageEl.classList.add('active');
   if (!autoFullscreenDone) {
@@ -653,6 +678,7 @@ function connectViewWS() {
           autoFullscreenDone = false;
           resetCrop(true);
           closeNativeHtmlStage();
+          setStandbyCurtain(false);
         } else if (msg.type === 'file_received') {
           toast('收到来自 Pad 的文件：' + msg.name);
         } else if (msg.type === 'remote_cmd') {

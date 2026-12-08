@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -205,8 +206,18 @@ func main() {
 	usbRootFlag := flag.String("usb", "", "U 盘根目录")
 	portFlag := flag.Int("port", 0, "监听端口")
 	cfBinFlag := flag.String("cf", "", "便携 cloudflared 路径（用于跨网段零配置自动反代）")
+	logPathFlag := flag.String("log", "", "可选：将诊断与延迟遥测日志同步写入指定文件（如 U 盘 keywake-win.log）")
 	noBrowser := flag.Bool("no-browser", false, "启动时不自动打开电脑大屏展示页")
 	flag.Parse()
+
+	if lp := strings.TrimSpace(*logPathFlag); lp != "" {
+		if lf, lerr := os.OpenFile(lp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644); lerr == nil {
+			defer lf.Close()
+			log.SetOutput(io.MultiWriter(os.Stdout, lf))
+			log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
+			log.Printf("[KeyWake-Diag] 日志收集已启动 -> %s (OS=%s/%s)", lp, runtime.GOOS, runtime.GOARCH)
+		}
+	}
 
 	exePath, _ := os.Executable()
 	exeDir := filepath.Dir(exePath)
@@ -349,18 +360,49 @@ func main() {
 		}()
 
 		var rxSeq int64
+		var winFrames int64
+		var winBytes int64
+		var maxGapMs int64
+		var maxWriteMs int64
+		lastFrameAt := time.Now()
+		lastStatAt := time.Now()
 		for {
 			op, payload, err := conn.ReadMessage()
 			if err != nil {
-				log.Printf("[KeyWake] Pad 停止投屏: %s", remoteDesc)
+				log.Printf("[KeyWake] Pad 停止投屏: %s (totalFrames=%d, err=%v)", remoteDesc, rxSeq, err)
 				return
 			}
 			if op == ws.OpBinary && len(payload) > 0 {
+				now := time.Now()
+				if payload[0] == 0x11 {
+					gap := now.Sub(lastFrameAt).Milliseconds()
+					if rxSeq > 0 && gap > maxGapMs {
+						maxGapMs = gap
+					}
+					lastFrameAt = now
+					winFrames++
+					winBytes += int64(len(payload))
+				}
+				wt0 := time.Now()
 				hub.broadcastBinary(payload)
+				wMs := time.Since(wt0).Milliseconds()
+				if wMs > maxWriteMs {
+					maxWriteMs = wMs
+				}
 				if payload[0] == 0x11 {
 					rxSeq++
 					ack := fmt.Sprintf(`{"type":"ack","seq":%d}`, rxSeq)
 					_ = conn.WriteFrame(ws.OpText, []byte(ack))
+				}
+				if time.Since(lastStatAt) >= 4*time.Second {
+					avgKB := int64(0)
+					if winFrames > 0 {
+						avgKB = (winBytes / winFrames) / 1024
+					}
+					log.Printf("[KeyWake-Diag] route=%s viewers=%d fps=%d avgFrame=%dKB maxRxGap=%dms maxBrowserWrite=%dms",
+						remoteDesc, hub.viewerCount(), hub.lastFps.Load(), avgKB, maxGapMs, maxWriteMs)
+					winFrames, winBytes, maxGapMs, maxWriteMs = 0, 0, 0, 0
+					lastStatAt = time.Now()
 				}
 			} else if op == ws.OpText && len(payload) > 0 {
 				var msg map[string]any
