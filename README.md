@@ -48,18 +48,23 @@
 
 ## 完整使用教程
 
-### 第一步：制作 KeyWake 启动 U 盘并安装平板端
+### 第一步：零编译开箱即用（直接拷贝 `KeyWake-USB/` 到 U 盘）
 
-1. **编译并一键写入 U 盘**（在 macOS 开发机上执行，详见下方「从源码构建」）：
-   ```bash
-   ./scripts/build-usb.sh /Volumes/你的U盘名称
-   ```
-   执行完成后，U 盘根目录的 `KeyWake/` 文件夹内会自动包含：
-   - `KeyWake-Win.bat`（Windows 免安装双击启动入口）
-   - `KeyWake-Mac.command`（macOS 免安装双击启动入口）
-   - `KeyWake.apk`（Android 平板/手机安装包）
-   - `bin/`（Windows / macOS 三架构静态二进制程序）
-2. **在平板上安装客户端**：将 `KeyWake.apk` 发送到 Android 平板并安装（支持 Android 8.0+，推荐 Android 14/15 平板）。
+普通用户**无需安装 Go、JDK 或 Android SDK**，仓库已内置编译好的开箱即用包 [`KeyWake-USB/`](./KeyWake-USB)：
+
+```text
+KeyWake-USB/
+├── KeyWake.apk                 # Android 平板/手机安装包（安装到平板）
+├── KeyWake-Win.bat             # Windows 免安装双击启动入口
+├── KeyWake-Mac.command         # macOS 免安装双击启动入口
+└── bin/                        # Win / Mac 静态单文件核心（脚本自动调用，勿删）
+```
+
+1. **拷贝到 U 盘**：直接下载本仓库（点击右上角 `Code` → `Download ZIP` 解压），把整个 **`KeyWake-USB/`** 文件夹复制到任意 U 盘中即可。
+2. **安装平板端**：将 `KeyWake-USB/KeyWake.apk` 发送到 Android 平板/手机并安装（支持 Android 8.0+，推荐 Android 14/15 平板）。
+   > macOS 首次双击 `KeyWake-Mac.command` 若提示无法打开未签名脚本，右键点击选择「打开」或在终端执行 `chmod +x KeyWake-Mac.command` 即可。
+
+> 如你是开发者希望自行修改源码并重编写入 U 盘，可直接运行 `./scripts/build-usb.sh /Volumes/你的U盘名称`（详见下方「从源码构建」）。
 
 ---
 
@@ -155,7 +160,8 @@ go test ./...
 
 ```text
 KeyWake/
-├── agent/                  # 跨平台 Go 讲台电脑端（零第三方依赖）
+├── KeyWake-USB/            # 【开箱即用】直接拷入 U 盘即可使用（含 APK、Win/Mac 启动脚本与预编译核心）
+├── agent/                  # 跨平台 Go 讲台电脑端源码（零第三方依赖）
 │   ├── main.go             # HTTP/WS 服务、6 位码配对、HTML 直渲接口
 │   ├── capture/            # Win/Mac 浏览器独立全屏拉起与系统工具
 │   ├── discovery/          # 局域网广播、UDP 反向触发与三节点云信令容灾

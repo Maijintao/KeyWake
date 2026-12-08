@@ -4,6 +4,10 @@ build/
 third_party/
 *.exe
 *.apk
+!KeyWake-USB/KeyWake.apk
+!KeyWake-USB/bin/keywake-win-amd64.exe
+KeyWake-USB/bin/key.json
+KeyWake-USB/*.log
 .keywake/key.json
 android/assets/default_key.json
 android/build/
