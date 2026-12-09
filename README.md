@@ -25,6 +25,14 @@
 
 ---
 
+## 界面与效果展示
+
+| 平板主控台（剧场级极简黑底 · 3K 遥控 · 边缘遮屏条） | 演讲者控制台（120Hz HTML 直渲 · 红色手写笔 · 跟随文件讲稿） |
+| :---: | :---: |
+| <img src="docs/preview-home.jpg" alt="KeyWake 主控台" width="100%" /> | <img src="docs/preview-presenter.jpg" alt="KeyWake 演讲者模式" width="100%" /> |
+
+---
+
 ## 核心特性
 
 - **双端零依赖、免安装秒启**
