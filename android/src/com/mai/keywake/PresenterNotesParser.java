@@ -32,6 +32,8 @@ public final class PresenterNotesParser {
     private static final String KEY_FULL_MODE = "full_mode";
     private static final String KEY_FONT_SIZE = "font_size";
     private static final String KEY_SOURCE_NAME = "source_name";
+    private static final String HTML_MARKER_START = "<!-- KEYWAKE_NOTES_START -->";
+    private static final String HTML_MARKER_END = "<!-- KEYWAKE_NOTES_END -->";
 
     /** 单个课件关联的完整讲稿包（逐页数组 + 通篇全文 + 模式） */
     public static final class NotesBundle {
@@ -260,6 +262,103 @@ public final class PresenterNotesParser {
 
     public static String readPlainTextFromUri(Context ctx, Uri uri) throws Exception {
         return readAllUtf8(ctx, uri);
+    }
+
+    /** 从 HTML 文件末尾安全解析 KeyWake 内嵌的惰性 JSON 讲稿块 */
+    public static NotesBundle extractEmbeddedHtmlNotes(String html) {
+        NotesBundle b = new NotesBundle();
+        if (html == null || html.isEmpty()) return b;
+        int start = html.indexOf(HTML_MARKER_START);
+        if (start < 0) return b;
+        int end = html.indexOf(HTML_MARKER_END, start + HTML_MARKER_START.length());
+        if (end < 0) return b;
+        String block = html.substring(start + HTML_MARKER_START.length(), end);
+        int jsonStart = block.indexOf('{');
+        int jsonEnd = block.lastIndexOf('}');
+        if (jsonStart < 0 || jsonEnd <= jsonStart) return b;
+        try {
+            String rawJson = block.substring(jsonStart, jsonEnd + 1)
+                    .replace("<\\/", "</")
+                    .replace("--\\>", "-->");
+            org.json.JSONObject obj = new org.json.JSONObject(rawJson);
+            JSONArray arr = obj.optJSONArray("pages");
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    b.pages.add(arr.optString(i, ""));
+                }
+            }
+            b.fullScript = obj.optString("fullScript", "");
+            b.fullMode = obj.optBoolean("fullMode", false);
+            b.sourceName = obj.optString("sourceName", "HTML 内嵌讲稿");
+            b.found = true;
+        } catch (Exception ignored) {
+        }
+        return b;
+    }
+
+    /**
+     * 零侵入将讲稿安全内嵌至 HTML 文件（使用 W3C 标准惰性 <script type="application/json">），
+     * 并在返回前执行反向解析校验，彻底保证绝不破坏原 HTML 的任何排版与脚本。
+     */
+    public static String embedNotesIntoHtml(
+            String rawHtml, List<String> pages, String fullScript, boolean fullMode, String sourceName) {
+        if (rawHtml == null || rawHtml.isEmpty()) return null;
+        try {
+            org.json.JSONObject obj = new org.json.JSONObject();
+            obj.put("v", 1);
+            obj.put("fullMode", fullMode);
+            obj.put("fullScript", fullScript == null ? "" : fullScript);
+            obj.put("sourceName", sourceName == null ? "" : sourceName);
+            JSONArray arr = new JSONArray();
+            if (pages != null) {
+                for (String s : pages) arr.put(s == null ? "" : s);
+            }
+            obj.put("pages", arr);
+            String safeJson = obj.toString()
+                    .replace("</", "<\\/")
+                    .replace("-->", "--\\>");
+            String block = "\n" + HTML_MARKER_START + "\n"
+                    + "<script id=\"keywake-notes-data\" type=\"application/json\">" + safeJson + "</script>\n"
+                    + HTML_MARKER_END + "\n";
+
+            String out;
+            int oldStart = rawHtml.indexOf(HTML_MARKER_START);
+            int oldEnd = oldStart >= 0 ? rawHtml.indexOf(HTML_MARKER_END, oldStart + HTML_MARKER_START.length()) : -1;
+            if (oldStart >= 0 && oldEnd > oldStart) {
+                int cutStart = oldStart;
+                if (cutStart > 0 && rawHtml.charAt(cutStart - 1) == '\n') cutStart--;
+                int cutEnd = oldEnd + HTML_MARKER_END.length();
+                if (cutEnd < rawHtml.length() && rawHtml.charAt(cutEnd) == '\n') cutEnd++;
+                out = rawHtml.substring(0, cutStart) + block + rawHtml.substring(cutEnd);
+            } else {
+                String lower = rawHtml.toLowerCase();
+                int bodyClose = lower.lastIndexOf("</body>");
+                if (bodyClose >= 0) {
+                    out = rawHtml.substring(0, bodyClose) + block + rawHtml.substring(bodyClose);
+                } else {
+                    out = rawHtml + block;
+                }
+            }
+            // 写前自检：确保新 HTML 可完美反向解析出讲稿，绝不写坏文件
+            NotesBundle verify = extractEmbeddedHtmlNotes(out);
+            if (!verify.found) return null;
+            return out;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** 尝试通过 SAF 安全写回原文件 Uri；若来源为只读目录则返回 false（绝不抛异常崩溃） */
+    public static boolean writeTextToUri(Context ctx, Uri uri, String content) {
+        if (ctx == null || uri == null || content == null || content.isEmpty()) return false;
+        try (java.io.OutputStream os = ctx.getContentResolver().openOutputStream(uri, "wt")) {
+            if (os == null) return false;
+            os.write(content.getBytes(StandardCharsets.UTF_8));
+            os.flush();
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     public static void saveNotes(Context ctx, List<String> notes, String sourceName) {

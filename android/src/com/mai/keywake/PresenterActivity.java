@@ -58,6 +58,7 @@ public class PresenterActivity extends Activity {
 
     private static final int REQ_PICK_DECK = 9201;
     private static final int REQ_PICK_NOTES = 9202;
+    private static final int REQ_EXPORT_HTML = 9203;
 
     private static final int DECK_NONE = 0;
     private static final int DECK_PDF = 1;
@@ -68,6 +69,8 @@ public class PresenterActivity extends Activity {
 
     private int deckType = DECK_NONE;
     private String deckName = "";
+    private Uri currentDeckUri = null;
+    private String currentDeckKey = "";
     private String htmlContent = "";
     private final List<String> pptxHtmlPages = new ArrayList<>();
 
@@ -620,6 +623,9 @@ public class PresenterActivity extends Activity {
     private void pickDeckFile() {
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         i.setType("*/*");
         i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
                 "application/vnd.openxmlformats-officedocument.presentationml.presentation",
@@ -630,6 +636,22 @@ public class PresenterActivity extends Activity {
                 "*/*"
         });
         startActivityForResult(i, REQ_PICK_DECK);
+    }
+
+    private void exportHtmlWithNotes() {
+        if (deckType != DECK_HTML || htmlContent == null || htmlContent.isEmpty()) {
+            showTip("请先打开一个 HTML 课件", true);
+            return;
+        }
+        String base = deckName.isEmpty() ? "presentation.html" : deckName;
+        String suggested = base.toLowerCase().endsWith(".html")
+                ? (base.substring(0, base.length() - 5) + "_含讲稿.html")
+                : (base + "_含讲稿.html");
+        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("text/html");
+        i.putExtra(Intent.EXTRA_TITLE, suggested);
+        startActivityForResult(i, REQ_EXPORT_HTML);
     }
 
     private void pickNotesFile() {
@@ -647,6 +669,8 @@ public class PresenterActivity extends Activity {
         String name = queryDisplayName(uri);
 
         if (requestCode == REQ_PICK_DECK) {
+            currentDeckUri = uri;
+            currentDeckKey = buildDeckKey(uri, name);
             String lower = name.toLowerCase();
             if (lower.endsWith(".pptx")) {
                 loadPptxDeck(uri, name);
@@ -661,6 +685,16 @@ public class PresenterActivity extends Activity {
             }
         } else if (requestCode == REQ_PICK_NOTES) {
             importNotesFromUri(uri, name);
+        } else if (requestCode == REQ_EXPORT_HTML) {
+            String embedded = PresenterNotesParser.embedNotesIntoHtml(
+                    htmlContent, notes, fullScript, fullScriptMode, notesSourceName);
+            if (embedded != null && PresenterNotesParser.writeTextToUri(this, uri, embedded)) {
+                htmlContent = embedded;
+                currentDeckUri = uri;
+                showTip("已导出含讲稿的 HTML：" + name + "（拷到任意设备打开自动带稿）", false);
+            } else {
+                showTip("导出含讲稿 HTML 失败，请重试", true);
+            }
         }
     }
 
@@ -682,7 +716,7 @@ public class PresenterActivity extends Activity {
                     deckName = name;
                     currentPage = 0;
 
-                    boolean restored = restoreSavedNotesForDeck(name);
+                    boolean restored = restoreSavedNotesForDeck(currentDeckKey);
                     if (!restored && !parsed.notes.isEmpty()) {
                         boolean hasAnyNote = false;
                         for (String n : parsed.notes) {
@@ -752,7 +786,7 @@ public class PresenterActivity extends Activity {
             deckType = DECK_PDF;
             deckName = name;
             currentPage = 0;
-            boolean restored = restoreSavedNotesForDeck(name);
+            boolean restored = restoreSavedNotesForDeck(currentDeckKey);
 
             previewPlaceholder.setVisibility(View.GONE);
             htmlPreviewWebView.setVisibility(View.GONE);
@@ -853,15 +887,28 @@ public class PresenterActivity extends Activity {
             if (stagePresentation != null) {
                 stagePresentation.showIdleCover("KEYWAKE 演讲者模式");
             }
-            // 直接把原汁原味的 HTML 甩给电脑端本地浏览器 120Hz 原生渲染（GSAP 动画零掉帧、4K 矢量锐利！）
-            boolean restored = restoreSavedNotesForDeck(name);
+            // 1. 优先从 HTML 文件本身读取 KeyWake 内嵌讲稿（真正跟随文件走）；否则按文件唯一键恢复本地独立存档
+            boolean restored = false;
+            PresenterNotesParser.NotesBundle embedded = PresenterNotesParser.extractEmbeddedHtmlNotes(htmlContent);
+            if (embedded.found) {
+                notes.clear();
+                notes.addAll(embedded.pages);
+                fullScript = embedded.fullScript;
+                fullScriptMode = embedded.fullMode;
+                notesSourceName = embedded.sourceName.isEmpty() ? (name + " (文件内嵌)") : embedded.sourceName;
+                deckRestoredSavedNotes = true;
+                restored = true;
+            } else {
+                restored = restoreSavedNotesForDeck(currentDeckKey);
+            }
             boolean pushed = ScreenCastService.pushHtmlDeckToPc(htmlContent);
             pageIndicatorText.setText("HTML 原生直渲 · 第 1 页 · " + name);
             renderNotesForCurrentPage();
             refreshCastPill();
+            String noteBadge = embedded.found ? "（已读取文件内嵌讲稿）" : (restored ? "（已恢复该文件专属讲稿）" : "");
             showTip(pushed
-                    ? ("已直推 HTML 120Hz 渲染：" + name + (restored ? "（已恢复上次讲稿）" : ""))
-                    : ("已加载本地 HTML 预览：" + name + (restored ? "（已恢复上次讲稿）" : "（离线彩排模式）")), false);
+                    ? ("已直推 HTML 120Hz 渲染：" + name + noteBadge)
+                    : ("已加载本地 HTML 预览：" + name + (noteBadge.isEmpty() ? "（离线彩排模式）" : noteBadge)), false);
         } catch (Exception e) {
             showTip("打开 HTML 失败：" + e.getMessage(), true);
         }
@@ -914,10 +961,17 @@ public class PresenterActivity extends Activity {
         }, "KeyWake-NotesImport").start();
     }
 
-    private boolean restoreSavedNotesForDeck(String targetDeckName) {
-        PresenterNotesParser.NotesBundle b = PresenterNotesParser.loadBundleForDeck(this, targetDeckName);
+    /** 按文件唯一指纹（文件名 + 字节大小）隔离每份课件讲稿；切换新课件时务必先清空上一份内存讲稿，绝不串稿！ */
+    private boolean restoreSavedNotesForDeck(String targetDeckKey) {
+        notes.clear();
+        fullScript = "";
+        fullScriptMode = false;
+        notesSourceName = "";
+        deckRestoredSavedNotes = false;
+
+        if (targetDeckKey == null || targetDeckKey.trim().isEmpty()) return false;
+        PresenterNotesParser.NotesBundle b = PresenterNotesParser.loadBundleForDeck(this, targetDeckKey);
         if (b.found) {
-            notes.clear();
             notes.addAll(b.pages);
             fullScript = b.fullScript;
             fullScriptMode = b.fullMode;
@@ -925,12 +979,40 @@ public class PresenterActivity extends Activity {
             deckRestoredSavedNotes = true;
             return true;
         }
-        deckRestoredSavedNotes = false;
         return false;
     }
 
-    private void persistCurrentDeckNotes() {
-        PresenterNotesParser.saveBundleForDeck(this, deckName, notes, fullScript, fullScriptMode, notesSourceName);
+    /** 保存讲稿：所有格式按当前文件唯一指纹独立持久化；HTML 额外自动零侵入安全写回原 .html 文件本身 */
+    private boolean persistCurrentDeckNotes() {
+        String key = !currentDeckKey.isEmpty() ? currentDeckKey : deckName;
+        PresenterNotesParser.saveBundleForDeck(this, key, notes, fullScript, fullScriptMode, notesSourceName);
+        if (deckType == DECK_HTML && htmlContent != null && !htmlContent.isEmpty()) {
+            String embedded = PresenterNotesParser.embedNotesIntoHtml(
+                    htmlContent, notes, fullScript, fullScriptMode, notesSourceName);
+            if (embedded != null) {
+                htmlContent = embedded;
+                if (currentDeckUri != null && PresenterNotesParser.writeTextToUri(this, currentDeckUri, embedded)) {
+                    // 写回成功后文件大小会变化，顺手刷新当前文件指纹并同步保存，确保下次读取 100% 命中
+                    currentDeckKey = buildDeckKey(currentDeckUri, deckName);
+                    PresenterNotesParser.saveBundleForDeck(this, currentDeckKey, notes, fullScript, fullScriptMode, notesSourceName);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private String buildDeckKey(Uri uri, String displayName) {
+        long size = -1L;
+        try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.SIZE}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(OpenableColumns.SIZE);
+                if (idx >= 0 && !c.isNull(idx)) size = c.getLong(idx);
+            }
+        } catch (Exception ignored) {
+        }
+        String safeName = displayName == null ? "" : displayName.trim();
+        return size > 0 ? (safeName + "#" + size) : safeName;
     }
 
     private static String joinNotesList(List<String> list) {
@@ -1117,11 +1199,18 @@ public class PresenterActivity extends Activity {
 
         Dialog dlg = createDarkDialog(box, 580);
 
-        Button fileBtn = makeSmallBtn("选文件 (.pptx/.md/.txt)", false, v -> {
+        Button fileBtn = makeSmallBtn("选文件", false, v -> {
             dlg.dismiss();
             pickNotesFile();
         });
-        headRow.addView(fileBtn, marginLp(8, 0, 8, 0));
+        headRow.addView(fileBtn, marginLp(8, 0, 6, 0));
+        if (deckType == DECK_HTML) {
+            Button exportBtn = makeSmallBtn("另存含讲稿HTML", false, v -> {
+                dlg.dismiss();
+                exportHtmlWithNotes();
+            });
+            headRow.addView(exportBtn, marginLp(0, 0, 6, 0));
+        }
         headRow.addView(makeSmallBtn("关闭", false, v -> dlg.dismiss()));
 
         TextView tip = new TextView(this);
@@ -1169,10 +1258,11 @@ public class PresenterActivity extends Activity {
             fullScript = raw;
             fullScriptMode = false;
             notesSourceName = "已粘贴讲稿";
-            persistCurrentDeckNotes();
+            boolean wroteHtml = persistCurrentDeckNotes();
             renderNotesForCurrentPage();
             dlg.dismiss();
-            showTip("已按段落分配到 " + split.size() + " 页并保存", false);
+            showTip("已按段落分配到 " + split.size() + " 页"
+                    + (wroteHtml ? "并安全写入原 HTML 文件" : "并绑定保存到当前文件"), false);
         }), weightLp(0, 5));
 
         btnRow.addView(makeActionBtn("作为通篇提词保存", true, v -> {
@@ -1184,10 +1274,10 @@ public class PresenterActivity extends Activity {
             fullScript = raw;
             fullScriptMode = true;
             notesSourceName = "通篇提词";
-            persistCurrentDeckNotes();
+            boolean wroteHtml = persistCurrentDeckNotes();
             renderNotesForCurrentPage();
             dlg.dismiss();
-            showTip("已保存为通篇提词稿（左侧翻页，右侧自由滚动）", false);
+            showTip("已保存通篇提词稿" + (wroteHtml ? "并安全写入原 HTML 文件" : "（已绑定当前文件）"), false);
         }), weightLp(5, 0));
 
         dlg.show();
@@ -1249,10 +1339,11 @@ public class PresenterActivity extends Activity {
             } else {
                 notes.set(currentPage, txt);
             }
-            persistCurrentDeckNotes();
+            boolean wroteHtml = persistCurrentDeckNotes();
             renderNotesForCurrentPage();
             dlg.dismiss();
-            showTip(fullScriptMode ? "已保存通篇演讲稿" : ("已保存第 " + (currentPage + 1) + " 页演讲稿"), false);
+            showTip((fullScriptMode ? "已保存通篇演讲稿" : ("已保存第 " + (currentPage + 1) + " 页演讲稿"))
+                    + (wroteHtml ? "（已安全写入原 HTML）" : ""), false);
         }), weightLp(5, 0));
 
         dlg.show();
