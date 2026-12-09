@@ -61,7 +61,7 @@ public class MainActivity extends Activity {
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private TextView keyIdText, statusText, inlineBanner;
-    private Button mainCastBtn, openAppBtn, presenterBtn, unbindBtn, sendFileBtn, qualityBtn;
+    private Button mainCastBtn, openAppBtn, presenterBtn, overlayBtn, unbindBtn, sendFileBtn, qualityBtn;
     private Button remoteFsBtn, remoteScaleBtn, remoteSharpBtn, remoteSyncBtn;
     private LinearLayout remotePanel, hostListContainer;
     private long lastSeenBannerSeq = 0L;
@@ -179,6 +179,23 @@ public class MainActivity extends Activity {
         tag.setLetterSpacing(0.18f);
         tag.setTypeface(Typeface.MONOSPACE);
         keyHeadRow.addView(tag, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        overlayBtn = new Button(this);
+        overlayBtn.setText("遮屏条 · 关");
+        overlayBtn.setAllCaps(false);
+        overlayBtn.setTextSize(11f);
+        overlayBtn.setTextColor(0xFFA1A1AA);
+        overlayBtn.setBackground(makeSurface(0xFF141418, 0xFF27272E, 8));
+        overlayBtn.setPadding(dp(10), dp(5), dp(10), dp(5));
+        overlayBtn.setMinHeight(0);
+        overlayBtn.setMinimumHeight(0);
+        overlayBtn.setMinWidth(0);
+        overlayBtn.setMinimumWidth(0);
+        overlayBtn.setOnClickListener(v -> showOverlayPermissionDialog(false));
+        LinearLayout.LayoutParams ovLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        ovLp.rightMargin = dp(8);
+        keyHeadRow.addView(overlayBtn, ovLp);
 
         unbindBtn = new Button(this);
         unbindBtn.setText("删除配对");
@@ -323,6 +340,74 @@ public class MainActivity extends Activity {
         handlePairIntentIfPresent(getIntent());
         refreshUI();
         renderHostList();
+        maybePromptOverlayOnFirstLaunch();
+    }
+
+    private void maybePromptOverlayOnFirstLaunch() {
+        if (Build.VERSION.SDK_INT < 23 || android.provider.Settings.canDrawOverlays(this)) return;
+        SharedPreferences sp = getSharedPreferences("keywake_prefs", MODE_PRIVATE);
+        if (sp.getBoolean("overlay_prompted_once", false)) return;
+        sp.edit().putBoolean("overlay_prompted_once", true).apply();
+        ui.postDelayed(() -> {
+            if (!isFinishing() && !android.provider.Settings.canDrawOverlays(this)) {
+                showOverlayPermissionDialog(true);
+            }
+        }, 400L);
+    }
+
+    /** 自绘剧场风「边缘隐形遮屏条」悬浮窗权限引导浮层 */
+    private void showOverlayPermissionDialog(boolean isFirstLaunch) {
+        boolean granted = Build.VERSION.SDK_INT < 23 || android.provider.Settings.canDrawOverlays(this);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+
+        TextView kicker = new TextView(this);
+        kicker.setText("EDGE PRIVACY HANDLE");
+        kicker.setTextColor(0xFF71717A);
+        kicker.setTextSize(10.5f);
+        kicker.setLetterSpacing(0.2f);
+        kicker.setTypeface(Typeface.MONOSPACE);
+        box.addView(kicker);
+
+        TextView title = new TextView(this);
+        title.setText(granted ? "边缘隐形遮屏条已就绪" : "开启切窗一键遮屏");
+        title.setTextColor(0xFFFAFAFA);
+        title.setTextSize(19f);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        title.setPadding(0, dp(6), 0, dp(8));
+        box.addView(title);
+
+        TextView desc = new TextView(this);
+        desc.setText(granted
+                ? "切入第三方应用投屏时，屏幕最右边缘会出现一条 3.5dp 极细半透明微线（可上下拖动）。\n上划切多任务前点一下它，大屏 0ms 切入隐私黑屏并展开恢复按钮；切回主控页或结束投屏自动隐藏。"
+                : "授权「显示在其他应用上层」后，切去第三方应用演示时屏幕最右边缘会出现一条几乎隐形的极细微线。\n准备上划切多任务前轻点一下，大屏 0ms 先进入隐私黑屏，1 帧不露多任务界面。");
+        desc.setTextColor(0xFF8E8E93);
+        desc.setTextSize(12.5f);
+        desc.setLineSpacing(dp(4), 1f);
+        box.addView(desc);
+
+        Dialog dlg = createCustomDarkDialog(box);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        rLp.topMargin = dp(20);
+        box.addView(btnRow, rLp);
+
+        btnRow.addView(makeHeroBtn(isFirstLaunch ? "暂不开启" : "关闭", false, v -> dlg.dismiss()), weightLp(0, 5));
+        btnRow.addView(makeHeroBtn(granted ? "管理权限" : "前往开启", true, v -> {
+            dlg.dismiss();
+            try {
+                Intent i = new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:" + getPackageName()));
+                startActivity(i);
+            } catch (Exception e) {
+                showInlineBanner("无法打开悬浮窗设置，请前往系统设置授予权限", true);
+            }
+        }), weightLp(5, 0));
+
+        dlg.show();
     }
 
     @Override
@@ -643,6 +728,15 @@ public class MainActivity extends Activity {
         keyIdText.setText(id.isValid() ? id.keyId : "未绑定钥匙");
         if (unbindBtn != null) {
             unbindBtn.setVisibility(id.isValid() ? View.VISIBLE : View.GONE);
+        }
+        if (overlayBtn != null) {
+            boolean ovOn = Build.VERSION.SDK_INT < 23 || android.provider.Settings.canDrawOverlays(this);
+            overlayBtn.setText(ovOn ? "遮屏条 · 开" : "遮屏条 · 关");
+            overlayBtn.setTextColor(ovOn ? 0xFF09090B : 0xFFA1A1AA);
+            overlayBtn.setBackground(makeSurface(
+                    ovOn ? 0xFFFAFAFA : 0xFF141418,
+                    ovOn ? 0xFFFAFAFA : 0xFF27272E,
+                    8));
         }
 
         boolean live = ScreenCastService.isRunning() && ScreenCastService.isHandshakeOk();

@@ -8,6 +8,9 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.graphics.PixelFormat;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.MediaCodec;
@@ -21,11 +24,17 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.provider.Settings;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.Display;
+import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.Surface;
+import android.view.View;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
+import android.widget.TextView;
 import android.widget.Toast;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
@@ -119,6 +128,14 @@ public class ScreenCastService extends Service {
     private static volatile StageDisplayListener sStageListener = null;
     private static volatile boolean sRemoteCrop = false;
     private static volatile boolean sMainUiVisible = false;
+    private static volatile boolean sManualPrivacyMask = false;
+
+    // 边缘极细隐私遮屏呼吸条（仅在切入第三方 App 投屏且已授权悬浮窗时自动浮现）
+    private WindowManager overlayWm;
+    private FrameLayout overlayRoot;
+    private View overlayHandleLine;
+    private TextView overlayPillText;
+    private WindowManager.LayoutParams overlayLp;
 
     public static final int QUALITY_3K = 0;   // 原生 3K (2520x1680 / 18Mbps / 60fps)
     public static final int QUALITY_2K = 1;   // 2K 丝滑 (1920x1280 / 12Mbps / 60fps)
@@ -524,10 +541,146 @@ public class ScreenCastService extends Service {
      */
     public static void setMainUiVisible(boolean visible) {
         sMainUiVisible = visible;
+        if (visible) {
+            // 回到 KeyWake 主控页时自动复位手动遮屏，下次点「打开应用」直接恢复展示
+            sManualPrivacyMask = false;
+        }
         ScreenCastService svc = sInstance;
-        if (svc == null || !sRunning || !sHandshakeOk) return;
-        boolean shouldMask = visible && !sStageMode;
-        svc.sendStandbyCmdInternal(shouldMask);
+        if (svc == null || !sRunning) return;
+        if (sHandshakeOk) {
+            boolean shouldMask = !sStageMode && (sMainUiVisible || sManualPrivacyMask);
+            svc.sendStandbyCmdInternal(shouldMask);
+        }
+        svc.mainHandler.post(svc::syncPrivacyOverlayState);
+    }
+
+    private void syncPrivacyOverlayState() {
+        boolean shouldShow = sRunning && sHandshakeOk && !sStageMode && !sMainUiVisible
+                && Build.VERSION.SDK_INT >= 23 && Settings.canDrawOverlays(this);
+        if (!shouldShow) {
+            removePrivacyOverlay();
+            return;
+        }
+        if (overlayRoot == null) {
+            createPrivacyOverlay();
+        }
+        updatePrivacyOverlayAppearance();
+    }
+
+    private void createPrivacyOverlay() {
+        try {
+            overlayWm = (WindowManager) getSystemService(WINDOW_SERVICE);
+            if (overlayWm == null) return;
+            float d = getResources().getDisplayMetrics().density;
+            int screenH = getResources().getDisplayMetrics().heightPixels;
+
+            overlayRoot = new FrameLayout(this);
+            overlayHandleLine = new View(this);
+            GradientDrawable lineBg = new GradientDrawable();
+            lineBg.setColor(0x52FFFFFF);
+            lineBg.setCornerRadius(Math.round(3 * d));
+            overlayHandleLine.setBackground(lineBg);
+            FrameLayout.LayoutParams lineLp = new FrameLayout.LayoutParams(
+                    Math.round(3.5f * d), Math.round(44 * d), Gravity.END | Gravity.CENTER_VERTICAL);
+            lineLp.rightMargin = Math.round(2 * d);
+            overlayRoot.addView(overlayHandleLine, lineLp);
+
+            overlayPillText = new TextView(this);
+            overlayPillText.setText("已遮屏 · 点此恢复");
+            overlayPillText.setTextColor(0xFF09090B);
+            overlayPillText.setTextSize(12f);
+            overlayPillText.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            overlayPillText.setPadding(Math.round(14 * d), Math.round(9 * d), Math.round(14 * d), Math.round(9 * d));
+            GradientDrawable pillBg = new GradientDrawable();
+            pillBg.setColor(0xFFFAFAFA);
+            pillBg.setCornerRadius(Math.round(18 * d));
+            overlayPillText.setBackground(pillBg);
+            overlayPillText.setVisibility(View.GONE);
+            FrameLayout.LayoutParams pillLp = new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.END | Gravity.CENTER_VERTICAL);
+            pillLp.rightMargin = Math.round(10 * d);
+            overlayRoot.addView(overlayPillText, pillLp);
+
+            int type = Build.VERSION.SDK_INT >= 26
+                    ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                    : WindowManager.LayoutParams.TYPE_PHONE;
+            overlayLp = new WindowManager.LayoutParams(
+                    Math.round(18 * d),
+                    Math.round(60 * d),
+                    type,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT);
+            overlayLp.gravity = Gravity.TOP | Gravity.END;
+            overlayLp.x = 0;
+            overlayLp.y = Math.round(screenH * 0.42f);
+
+            final float touchSlop = 8f * d;
+            final float[] downRawY = {0f};
+            final int[] startY = {0};
+            final boolean[] dragged = {false};
+            overlayRoot.setOnTouchListener((v, ev) -> {
+                if (overlayLp == null || overlayWm == null) return false;
+                switch (ev.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        downRawY[0] = ev.getRawY();
+                        startY[0] = overlayLp.y;
+                        dragged[0] = false;
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        float dy = ev.getRawY() - downRawY[0];
+                        if (Math.abs(dy) > touchSlop) dragged[0] = true;
+                        if (dragged[0]) {
+                            int maxH = Math.max(200, getResources().getDisplayMetrics().heightPixels - Math.round(80 * d));
+                            overlayLp.y = Math.max(Math.round(40 * d), Math.min(maxH, startY[0] + Math.round(dy)));
+                            try { overlayWm.updateViewLayout(overlayRoot, overlayLp); } catch (Exception ignored) {}
+                        }
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                        if (!dragged[0]) {
+                            sManualPrivacyMask = !sManualPrivacyMask;
+                            boolean shouldMask = !sStageMode && (sMainUiVisible || sManualPrivacyMask);
+                            sendStandbyCmdInternal(shouldMask);
+                            updatePrivacyOverlayAppearance();
+                        }
+                        return true;
+                    default:
+                        return false;
+                }
+            });
+
+            overlayWm.addView(overlayRoot, overlayLp);
+        } catch (Exception e) {
+            overlayRoot = null;
+        }
+    }
+
+    private void updatePrivacyOverlayAppearance() {
+        if (overlayRoot == null || overlayLp == null || overlayWm == null) return;
+        float d = getResources().getDisplayMetrics().density;
+        if (sManualPrivacyMask) {
+            overlayHandleLine.setVisibility(View.GONE);
+            overlayPillText.setVisibility(View.VISIBLE);
+            overlayLp.width = WindowManager.LayoutParams.WRAP_CONTENT;
+            overlayLp.height = WindowManager.LayoutParams.WRAP_CONTENT;
+        } else {
+            overlayPillText.setVisibility(View.GONE);
+            overlayHandleLine.setVisibility(View.VISIBLE);
+            overlayLp.width = Math.round(18 * d);
+            overlayLp.height = Math.round(60 * d);
+        }
+        try { overlayWm.updateViewLayout(overlayRoot, overlayLp); } catch (Exception ignored) {}
+    }
+
+    private void removePrivacyOverlay() {
+        if (overlayWm != null && overlayRoot != null) {
+            try { overlayWm.removeView(overlayRoot); } catch (Exception ignored) {}
+        }
+        overlayRoot = null;
+        overlayHandleLine = null;
+        overlayPillText = null;
+        overlayLp = null;
     }
 
     private void sendStandbyCmdInternal(boolean active) {
@@ -561,6 +714,7 @@ public class ScreenCastService extends Service {
             return;
         }
         sStageMode = enabled;
+        svc.mainHandler.post(svc::syncPrivacyOverlayState);
         new Thread(() -> {
             svc.reconfigureEncoderInPlace();
             if (enabled) {
@@ -1443,7 +1597,9 @@ public class ScreenCastService extends Service {
         sHandshakeOk = false;
         sStageMode = false;
         sRemoteCrop = false;
+        sManualPrivacyMask = false;
         sStageListener = null;
+        mainHandler.post(this::removePrivacyOverlay);
         if (sInstance == this) sInstance = null;
         BeaconListener.removeListener(beaconCallback);
         if (displayManager != null) {
