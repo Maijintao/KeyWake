@@ -28,8 +28,19 @@ public final class PresenterNotesParser {
 
     private static final String PREF_NAME = "keywake_presenter_notes";
     private static final String KEY_NOTES_JSON = "notes_json";
+    private static final String KEY_FULL_SCRIPT = "full_script";
+    private static final String KEY_FULL_MODE = "full_mode";
     private static final String KEY_FONT_SIZE = "font_size";
     private static final String KEY_SOURCE_NAME = "source_name";
+
+    /** 单个课件关联的完整讲稿包（逐页数组 + 通篇全文 + 模式） */
+    public static final class NotesBundle {
+        public final List<String> pages = new ArrayList<>();
+        public String fullScript = "";
+        public boolean fullMode = false;
+        public String sourceName = "";
+        public boolean found = false;
+    }
 
     private static final Pattern SLIDE_REL_NAME = Pattern.compile("^ppt/slides/_rels/slide(\\d+)\\.xml\\.rels$");
     private static final Pattern TARGET_NOTES = Pattern.compile("Target=\"([^\"]*notesSlides/notesSlide\\d+\\.xml)\"");
@@ -132,23 +143,25 @@ public final class PresenterNotesParser {
         return sb.toString().trim();
     }
 
-    /** 解析 Markdown / 纯文本讲稿（支持 --- 或 === 或 # 第X页 分页） */
-    public static List<String> parsePlainOrMarkdown(String raw) {
+    /** 按自然空行段落或分隔线将整篇讲稿切分为逐页列表（零语法） */
+    public static List<String> splitSmartPages(String raw) {
         List<String> pages = new ArrayList<>();
         if (raw == null || raw.trim().isEmpty()) return pages;
         String normalized = raw.replace("\r\n", "\n").replace("\r", "\n");
 
-        // 优先按 --- 或 === 分隔线分页
-        String[] blocks = normalized.split("(?m)^\\s*(?:---+|=+)\\s*$");
+        // 1. 优先识别显式分隔线 --- 或 ===（保留空页占位，防止跳页错位）
+        String[] blocks = normalized.split("(?m)^\\s*(?:---+|=+)\\s*$", -1);
         if (blocks.length > 1) {
             for (String b : blocks) {
-                String t = b.trim();
-                if (!t.isEmpty()) pages.add(t);
+                pages.add(b.trim());
+            }
+            while (!pages.isEmpty() && pages.get(pages.size() - 1).isEmpty()) {
+                pages.remove(pages.size() - 1);
             }
             return pages;
         }
 
-        // 其次按二级/一级标题分页（如 # 第1页 / ## 封面）
+        // 2. 其次识别 Markdown 标题分页（# / ##）
         String[] headingBlocks = normalized.split("(?m)(?=^#{1,2}\\s+)");
         if (headingBlocks.length > 1) {
             for (String b : headingBlocks) {
@@ -158,21 +171,99 @@ public final class PresenterNotesParser {
             return pages;
         }
 
-        // 无显式分隔符时作为单页讲稿
-        pages.add(normalized.trim());
+        // 3. 无任何标记时，按空行自然段落切分到各页
+        String[] paras = normalized.split("\\n\\s*\\n+");
+        for (String p : paras) {
+            String t = p.trim();
+            if (!t.isEmpty()) pages.add(t);
+        }
+        if (pages.isEmpty()) {
+            pages.add(normalized.trim());
+        }
         return pages;
     }
 
-    public static void saveNotes(Context ctx, List<String> notes, String sourceName) {
+    /** 解析 Markdown / 纯文本讲稿（支持 --- 或 === 或 # 第X页 分页） */
+    public static List<String> parsePlainOrMarkdown(String raw) {
+        return splitSmartPages(raw);
+    }
+
+    private static String deckPrefix(String deckName) {
+        if (deckName == null || deckName.trim().isEmpty()) return "";
+        return "deck_" + Integer.toHexString(deckName.trim().toLowerCase().hashCode()) + "_";
+    }
+
+    /** 按课件名持久化保存讲稿（同时更新默认最近讲稿），不同课件彩排互不覆盖 */
+    public static void saveBundleForDeck(
+            Context ctx, String deckName, List<String> notes, String fullScript, boolean fullMode, String sourceName) {
         JSONArray arr = new JSONArray();
         if (notes != null) {
             for (String s : notes) arr.put(s == null ? "" : s);
         }
+        String json = arr.toString();
+        String safeFull = fullScript == null ? "" : fullScript;
+        String safeSrc = sourceName == null ? "" : sourceName;
+        SharedPreferences.Editor ed = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit();
+        ed.putString(KEY_NOTES_JSON, json)
+                .putString(KEY_FULL_SCRIPT, safeFull)
+                .putBoolean(KEY_FULL_MODE, fullMode)
+                .putString(KEY_SOURCE_NAME, safeSrc);
+        String pfx = deckPrefix(deckName);
+        if (!pfx.isEmpty()) {
+            ed.putBoolean(pfx + "saved", true)
+                    .putString(pfx + KEY_NOTES_JSON, json)
+                    .putString(pfx + KEY_FULL_SCRIPT, safeFull)
+                    .putBoolean(pfx + KEY_FULL_MODE, fullMode)
+                    .putString(pfx + KEY_SOURCE_NAME, safeSrc);
+        }
+        ed.apply();
+    }
+
+    /** 按课件名读取已保存的讲稿包；若该课件从未保存过，found 为 false */
+    public static NotesBundle loadBundleForDeck(Context ctx, String deckName) {
+        NotesBundle b = new NotesBundle();
         SharedPreferences sp = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
-        sp.edit()
-                .putString(KEY_NOTES_JSON, arr.toString())
-                .putString(KEY_SOURCE_NAME, sourceName == null ? "" : sourceName)
-                .apply();
+        String pfx = deckPrefix(deckName);
+        if (!pfx.isEmpty()) {
+            if (!sp.getBoolean(pfx + "saved", false)) {
+                return b;
+            }
+            b.found = true;
+            parseJsonIntoList(sp.getString(pfx + KEY_NOTES_JSON, ""), b.pages);
+            b.fullScript = sp.getString(pfx + KEY_FULL_SCRIPT, "");
+            b.fullMode = sp.getBoolean(pfx + KEY_FULL_MODE, false);
+            b.sourceName = sp.getString(pfx + KEY_SOURCE_NAME, "");
+            return b;
+        }
+        String json = sp.getString(KEY_NOTES_JSON, "");
+        String full = sp.getString(KEY_FULL_SCRIPT, "");
+        if ((json != null && !json.isEmpty()) || (full != null && !full.isEmpty())) {
+            b.found = true;
+            parseJsonIntoList(json, b.pages);
+            b.fullScript = full == null ? "" : full;
+            b.fullMode = sp.getBoolean(KEY_FULL_MODE, false);
+            b.sourceName = sp.getString(KEY_SOURCE_NAME, "");
+        }
+        return b;
+    }
+
+    private static void parseJsonIntoList(String json, List<String> out) {
+        if (json == null || json.isEmpty()) return;
+        try {
+            JSONArray arr = new JSONArray(json);
+            for (int i = 0; i < arr.length(); i++) {
+                out.add(arr.optString(i, ""));
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    public static String readPlainTextFromUri(Context ctx, Uri uri) throws Exception {
+        return readAllUtf8(ctx, uri);
+    }
+
+    public static void saveNotes(Context ctx, List<String> notes, String sourceName) {
+        saveBundleForDeck(ctx, "", notes, "", false, sourceName);
     }
 
     public static List<String> loadNotes(Context ctx) {

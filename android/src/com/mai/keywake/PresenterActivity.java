@@ -1,7 +1,7 @@
 package com.mai.keywake;
 
 import android.app.Activity;
-import android.app.AlertDialog;
+import android.app.Dialog;
 import android.app.Presentation;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -13,6 +13,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.pdf.PdfRenderer;
 import android.net.Uri;
@@ -27,6 +28,7 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
 import android.view.WindowManager;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
@@ -77,6 +79,9 @@ public class PresenterActivity extends Activity {
     private Bitmap nextSlideBitmap;
 
     private final List<String> notes = new ArrayList<>();
+    private String fullScript = "";
+    private boolean fullScriptMode = false;
+    private boolean deckRestoredSavedNotes = false;
     private String notesSourceName = "";
     private float notesFontSize = 20f;
     private int prevRemoteScale = 1;
@@ -107,7 +112,7 @@ public class PresenterActivity extends Activity {
     private long lastLaserSendMs = 0L;
 
     // UI 控件
-    private Button timerBtn, laserBtn, sharpQuickBtn;
+    private Button timerBtn, laserBtn, sharpQuickBtn, notesModeBtn;
     private TextView modeStatusPill, inlineTipBar;
     private FrameLayout previewStageBox;
     private ImageView pdfPreviewView, nextPreviewView;
@@ -146,14 +151,16 @@ public class PresenterActivity extends Activity {
 
         prevRemoteScale = ScreenCastService.getRemoteScale();
         notesFontSize = PresenterNotesParser.loadFontSize(this);
-        notesSourceName = PresenterNotesParser.loadSourceName(this);
-        List<String> saved = PresenterNotesParser.loadNotes(this);
-        if (!saved.isEmpty()) {
-            notes.addAll(saved);
+        PresenterNotesParser.NotesBundle savedBundle = PresenterNotesParser.loadBundleForDeck(this, "");
+        if (savedBundle.found) {
+            notes.addAll(savedBundle.pages);
+            fullScript = savedBundle.fullScript;
+            fullScriptMode = savedBundle.fullMode;
+            notesSourceName = savedBundle.sourceName;
         } else {
             notes.add("欢迎使用 KeyWake 演讲者模式！\n\n"
-                    + "• 点左上角「📂 打开 PPTX / PDF / HTML」加载答辩课件，讲台大屏将以标准 16:9 满血 2K/3K 独立副屏完整输出（绝不裁边、绝不显示右侧讲稿）。\n"
-                    + "• 打开 .pptx 会自动还原页面并提取全部演讲者备注；打开 HTML 会自动提取内嵌备注；也可点右上角「导讲稿」导入 .pptx / .md / .txt。");
+                    + "• 点左上角「打开课件」加载 PPTX / PDF / HTML，平时离线即可彩排并自动按课件记住讲稿。\n"
+                    + "• 打开 .pptx 会自动提取 PPT 演讲者备注；PDF / HTML 可点右上角「导入讲稿」直接粘贴整篇演讲稿，支持「通篇提词」或「逐页同步」。");
         }
 
         buildUi();
@@ -454,7 +461,14 @@ public class PresenterActivity extends Activity {
         notesHeaderText.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         headRow.addView(notesHeaderText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        headRow.addView(makeSmallBtn("导入讲稿", false, v -> pickNotesFile()), marginLp(4, 0, 5, 0));
+        notesModeBtn = makeSmallBtn(fullScriptMode ? "通篇" : "逐页", false, v -> {
+            fullScriptMode = !fullScriptMode;
+            persistCurrentDeckNotes();
+            renderNotesForCurrentPage();
+            showTip(fullScriptMode ? "已切至通篇提词模式（自由滚动，翻页不跳动）" : "已切至逐页同步模式（随课件翻页自动切换）", false);
+        });
+        headRow.addView(notesModeBtn, marginLp(4, 0, 5, 0));
+        headRow.addView(makeSmallBtn("导入讲稿", false, v -> showImportNotesDialog()), marginLp(0, 0, 5, 0));
         headRow.addView(makeSmallBtn("编辑", false, v -> showEditNoteDialog()), marginLp(0, 0, 5, 0));
         headRow.addView(makeSmallBtn("A-", false, v -> adjustFontSize(-2f)), marginLp(0, 0, 5, 0));
         headRow.addView(makeSmallBtn("A+", false, v -> adjustFontSize(2f)), marginLp(0, 0, 0, 0));
@@ -492,7 +506,6 @@ public class PresenterActivity extends Activity {
         notesScrollView.setPadding(dp(18), dp(16), dp(18), dp(16));
         LinearLayout.LayoutParams nsLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        nsLp.bottomMargin = dp(10);
         rightPane.addView(notesScrollView, nsLp);
 
         notesBodyText = new TextView(this);
@@ -502,14 +515,6 @@ public class PresenterActivity extends Activity {
         notesBodyText.setTextIsSelectable(true);
         notesScrollView.addView(notesBodyText, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        LinearLayout notesFoot = new LinearLayout(this);
-        notesFoot.setOrientation(LinearLayout.HORIZONTAL);
-        rightPane.addView(notesFoot, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        notesFoot.addView(makeActionBtn("上一页稿子", false, v -> stepPage(-1)), weightLp(0, 5));
-        notesFoot.addView(makeActionBtn("下一页稿子", false, v -> stepPage(1)), weightLp(5, 0));
     }
 
     /**
@@ -677,7 +682,8 @@ public class PresenterActivity extends Activity {
                     deckName = name;
                     currentPage = 0;
 
-                    if (!parsed.notes.isEmpty()) {
+                    boolean restored = restoreSavedNotesForDeck(name);
+                    if (!restored && !parsed.notes.isEmpty()) {
                         boolean hasAnyNote = false;
                         for (String n : parsed.notes) {
                             if (n != null && !n.trim().isEmpty()) {
@@ -688,8 +694,10 @@ public class PresenterActivity extends Activity {
                         if (hasAnyNote) {
                             notes.clear();
                             notes.addAll(parsed.notes);
+                            fullScript = joinNotesList(parsed.notes);
+                            fullScriptMode = false;
                             notesSourceName = name + " (PPTX备注)";
-                            PresenterNotesParser.saveNotes(this, notes, notesSourceName);
+                            persistCurrentDeckNotes();
                         }
                     }
 
@@ -744,6 +752,7 @@ public class PresenterActivity extends Activity {
             deckType = DECK_PDF;
             deckName = name;
             currentPage = 0;
+            boolean restored = restoreSavedNotesForDeck(name);
 
             previewPlaceholder.setVisibility(View.GONE);
             htmlPreviewWebView.setVisibility(View.GONE);
@@ -752,7 +761,8 @@ public class PresenterActivity extends Activity {
             renderPdfPage(0);
             renderNotesForCurrentPage();
             refreshCastPill();
-            showTip("已加载 PDF：" + name + "（共 " + pdfPageCount + " 页，16:9 满血输出）", false);
+            showTip("已加载 PDF：" + name + "（共 " + pdfPageCount + " 页"
+                    + (restored ? " · 已恢复上次讲稿" : "") + "）", false);
         } catch (Exception e) {
             showTip("打开 PDF 失败：" + e.getMessage(), true);
             closePdfResources();
@@ -844,13 +854,14 @@ public class PresenterActivity extends Activity {
                 stagePresentation.showIdleCover("KEYWAKE 演讲者模式");
             }
             // 直接把原汁原味的 HTML 甩给电脑端本地浏览器 120Hz 原生渲染（GSAP 动画零掉帧、4K 矢量锐利！）
+            boolean restored = restoreSavedNotesForDeck(name);
             boolean pushed = ScreenCastService.pushHtmlDeckToPc(htmlContent);
             pageIndicatorText.setText("HTML 原生直渲 · 第 1 页 · " + name);
             renderNotesForCurrentPage();
             refreshCastPill();
             showTip(pushed
-                    ? ("已直推 HTML 到电脑原生 120Hz 渲染：" + name + "（GSAP 满血丝滑，0 压缩！）")
-                    : ("已加载本地 HTML 预览：" + name + "（连上电脑后自动直推原生渲染）"), false);
+                    ? ("已直推 HTML 120Hz 渲染：" + name + (restored ? "（已恢复上次讲稿）" : ""))
+                    : ("已加载本地 HTML 预览：" + name + (restored ? "（已恢复上次讲稿）" : "（离线彩排模式）")), false);
         } catch (Exception e) {
             showTip("打开 HTML 失败：" + e.getMessage(), true);
         }
@@ -859,23 +870,79 @@ public class PresenterActivity extends Activity {
     private void importNotesFromUri(Uri uri, String name) {
         new Thread(() -> {
             try {
-                List<String> parsed = PresenterNotesParser.parseFromUri(this, uri, name);
+                String lower = name == null ? "" : name.toLowerCase();
+                if (lower.endsWith(".pptx")) {
+                    List<String> parsed = PresenterNotesParser.parsePptxNotes(this, uri);
+                    ui.post(() -> {
+                        if (parsed.isEmpty()) {
+                            showTip("未在 " + name + " 中检测到 PPTX 演讲者备注", true);
+                            return;
+                        }
+                        notes.clear();
+                        notes.addAll(parsed);
+                        fullScript = joinNotesList(parsed);
+                        fullScriptMode = false;
+                        notesSourceName = name;
+                        persistCurrentDeckNotes();
+                        renderNotesForCurrentPage();
+                        showTip("已提取 PPTX 备注：" + name + "（共 " + parsed.size() + " 页，已自动对齐保存）", false);
+                    });
+                    return;
+                }
+                String rawText = PresenterNotesParser.readPlainTextFromUri(this, uri);
+                List<String> parsed = PresenterNotesParser.splitSmartPages(rawText);
                 ui.post(() -> {
-                    if (parsed.isEmpty()) {
-                        showTip("未在 " + name + " 中检测到演讲稿内容", true);
+                    if (rawText == null || rawText.trim().isEmpty()) {
+                        showTip("文件内容为空：" + name, true);
                         return;
                     }
                     notes.clear();
                     notes.addAll(parsed);
+                    fullScript = rawText.trim();
+                    // 若原文没有显式分页符（只切出 1 段）则自动切入通篇提词模式；否则进入逐页同步
+                    fullScriptMode = (parsed.size() <= 1);
                     notesSourceName = name;
-                    PresenterNotesParser.saveNotes(this, notes, notesSourceName);
+                    persistCurrentDeckNotes();
                     renderNotesForCurrentPage();
-                    showTip("已导入演讲稿：" + name + "（共 " + parsed.size() + " 页）", false);
+                    showTip(fullScriptMode
+                            ? ("已作为通篇提词导入：" + name)
+                            : ("已导入并自动分页：" + name + "（共 " + parsed.size() + " 页，可随时切「通篇」阅读）"), false);
                 });
             } catch (Exception e) {
                 ui.post(() -> showTip("解析讲稿失败：" + e.getMessage(), true));
             }
         }, "KeyWake-NotesImport").start();
+    }
+
+    private boolean restoreSavedNotesForDeck(String targetDeckName) {
+        PresenterNotesParser.NotesBundle b = PresenterNotesParser.loadBundleForDeck(this, targetDeckName);
+        if (b.found) {
+            notes.clear();
+            notes.addAll(b.pages);
+            fullScript = b.fullScript;
+            fullScriptMode = b.fullMode;
+            notesSourceName = b.sourceName;
+            deckRestoredSavedNotes = true;
+            return true;
+        }
+        deckRestoredSavedNotes = false;
+        return false;
+    }
+
+    private void persistCurrentDeckNotes() {
+        PresenterNotesParser.saveBundleForDeck(this, deckName, notes, fullScript, fullScriptMode, notesSourceName);
+    }
+
+    private static String joinNotesList(List<String> list) {
+        if (list == null || list.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < list.size(); i++) {
+            String t = list.get(i);
+            if (t == null || t.trim().isEmpty()) continue;
+            if (sb.length() > 0) sb.append("\n\n");
+            sb.append(t.trim());
+        }
+        return sb.toString();
     }
 
     // ==================== 翻页与演讲稿联动 ====================
@@ -925,7 +992,7 @@ public class PresenterActivity extends Activity {
     }
 
     private void tryExtractHtmlNotes(WebView wv) {
-        if (wv == null || deckType != DECK_HTML) return;
+        if (wv == null || deckType != DECK_HTML || deckRestoredSavedNotes) return;
         String js = "(function(){"
                 + "if(Array.isArray(window.KEYWAKE_NOTES)&&window.KEYWAKE_NOTES.length){return JSON.stringify(window.KEYWAKE_NOTES);}"
                 + "var out=[];"
@@ -948,8 +1015,10 @@ public class PresenterActivity extends Activity {
                     if (arr.length() > 0) {
                         notes.clear();
                         for (int i = 0; i < arr.length(); i++) notes.add(arr.optString(i, ""));
+                        fullScript = joinNotesList(notes);
+                        fullScriptMode = false;
                         notesSourceName = deckName + " (内嵌备注)";
-                        PresenterNotesParser.saveNotes(this, notes, notesSourceName);
+                        persistCurrentDeckNotes();
                         renderNotesForCurrentPage();
                         showTip("已自动提取 HTML 内嵌讲稿（共 " + arr.length() + " 页）", false);
                     }
@@ -961,15 +1030,35 @@ public class PresenterActivity extends Activity {
 
     private void renderNotesForCurrentPage() {
         if (notesHeaderText == null || notesBodyText == null) return;
+        if (notesModeBtn != null) {
+            notesModeBtn.setText(fullScriptMode ? "通篇" : "逐页");
+            styleSmallBtn(notesModeBtn, fullScriptMode);
+        }
+        String srcSuffix = notesSourceName.isEmpty() ? "" : (" · " + notesSourceName);
+
+        if (fullScriptMode) {
+            notesHeaderText.setText("通篇提词稿" + srcSuffix);
+            String text = (fullScript != null && !fullScript.trim().isEmpty())
+                    ? fullScript : joinNotesList(notes);
+            if (text.trim().isEmpty()) {
+                notesBodyText.setTextColor(0xFF707582);
+                notesBodyText.setText("（暂无通篇提词稿，点右上角「导入讲稿」直接粘贴整篇演讲稿，无需任何分页符号）");
+            } else {
+                notesBodyText.setTextColor(0xFFF2F3F7);
+                notesBodyText.setText(text);
+            }
+            notesBodyText.setTextSize(notesFontSize);
+            return;
+        }
+
         int deckTotal = deckType == DECK_PPTX ? pptxHtmlPages.size() : pdfPageCount;
         int totalPages = Math.max(notes.size(), Math.max(deckTotal, currentPage + 1));
-        String srcSuffix = notesSourceName.isEmpty() ? "" : (" · " + notesSourceName);
         notesHeaderText.setText("第 " + (currentPage + 1) + " / " + totalPages + " 页讲稿" + srcSuffix);
 
         String body = (currentPage >= 0 && currentPage < notes.size()) ? notes.get(currentPage) : "";
         if (body == null || body.trim().isEmpty()) {
             notesBodyText.setTextColor(0xFF707582);
-            notesBodyText.setText("（本页暂无演讲稿，点右上角「编辑」可立即补充，或点「导讲稿」导入 .pptx / .md）");
+            notesBodyText.setText("（本页暂无演讲稿，点右上角「编辑」补充本页，或点「导入讲稿」粘贴全文 / 切至「通篇」模式）");
         } else {
             notesBodyText.setTextColor(0xFFF2F3F7);
             notesBodyText.setText(body);
@@ -978,23 +1067,195 @@ public class PresenterActivity extends Activity {
         if (notesScrollView != null) notesScrollView.scrollTo(0, 0);
     }
 
+    private Dialog createDarkDialog(LinearLayout body, int maxWidthDp) {
+        Dialog dlg = new Dialog(this);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        body.setBackground(surfaceBg(0xFF0A0A0D, 0xFF27272E, 18));
+        body.setPadding(dp(22), dp(20), dp(22), dp(20));
+        dlg.setContentView(body);
+        Window win = dlg.getWindow();
+        if (win != null) {
+            win.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            win.setDimAmount(0.78f);
+            int screenW = getResources().getDisplayMetrics().widthPixels;
+            int w = Math.min(screenW - dp(40), dp(maxWidthDp));
+            win.setLayout(w, WindowManager.LayoutParams.WRAP_CONTENT);
+        }
+        return dlg;
+    }
+
+    /** KeyWake 自绘剧场风纯黑「导入 / 粘贴讲稿」弹窗：0 语法，支持通篇提词、按段分页与文件导入 */
+    private void showImportNotesDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout headRow = new LinearLayout(this);
+        headRow.setOrientation(LinearLayout.HORIZONTAL);
+        headRow.setGravity(Gravity.CENTER_VERTICAL);
+        box.addView(headRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+        headRow.addView(titleCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView kicker = new TextView(this);
+        kicker.setText("IMPORT SCRIPT");
+        kicker.setTextColor(0xFF71717A);
+        kicker.setTextSize(10.5f);
+        kicker.setLetterSpacing(0.2f);
+        kicker.setTypeface(Typeface.MONOSPACE);
+        titleCol.addView(kicker);
+
+        TextView title = new TextView(this);
+        title.setText("导入或粘贴演讲稿");
+        title.setTextColor(0xFFFAFAFA);
+        title.setTextSize(19f);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        title.setPadding(0, dp(3), 0, 0);
+        titleCol.addView(title);
+
+        Dialog dlg = createDarkDialog(box, 580);
+
+        Button fileBtn = makeSmallBtn("选文件 (.pptx/.md/.txt)", false, v -> {
+            dlg.dismiss();
+            pickNotesFile();
+        });
+        headRow.addView(fileBtn, marginLp(8, 0, 8, 0));
+        headRow.addView(makeSmallBtn("关闭", false, v -> dlg.dismiss()));
+
+        TextView tip = new TextView(this);
+        String deckHint = deckName.isEmpty() ? "当前会话" : ("「" + deckName + "」");
+        tip.setText("直接粘贴微信/备忘录里的完整稿子即可，保存后自动绑定到 " + deckHint + "，下次打开自动恢复");
+        tip.setTextColor(0xFF8E8E93);
+        tip.setTextSize(12f);
+        tip.setPadding(0, dp(8), 0, dp(12));
+        box.addView(tip);
+
+        EditText et = new EditText(this);
+        et.setHint("在此粘贴整篇演讲稿（不用写任何标记符号）...");
+        et.setHintTextColor(0xFF52525B);
+        et.setTextColor(0xFFFAFAFA);
+        et.setTextSize(14f);
+        et.setLineSpacing(dp(4), 1.15f);
+        et.setGravity(Gravity.TOP | Gravity.START);
+        et.setMinLines(8);
+        et.setMaxLines(12);
+        et.setPadding(dp(14), dp(12), dp(14), dp(12));
+        et.setBackground(surfaceBg(0xFF040406, 0xFF34343D, 12));
+        String existing = (fullScript != null && !fullScript.trim().isEmpty()) ? fullScript : joinNotesList(notes);
+        if (!existing.startsWith("欢迎使用 KeyWake")) {
+            et.setText(existing);
+        }
+        box.addView(et, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bLp.topMargin = dp(16);
+        box.addView(btnRow, bLp);
+
+        btnRow.addView(makeActionBtn("按段落分配到各页", false, v -> {
+            String raw = et.getText().toString().trim();
+            if (raw.isEmpty()) {
+                showTip("请先粘贴演讲稿内容", true);
+                return;
+            }
+            List<String> split = PresenterNotesParser.splitSmartPages(raw);
+            notes.clear();
+            notes.addAll(split);
+            fullScript = raw;
+            fullScriptMode = false;
+            notesSourceName = "已粘贴讲稿";
+            persistCurrentDeckNotes();
+            renderNotesForCurrentPage();
+            dlg.dismiss();
+            showTip("已按段落分配到 " + split.size() + " 页并保存", false);
+        }), weightLp(0, 5));
+
+        btnRow.addView(makeActionBtn("作为通篇提词保存", true, v -> {
+            String raw = et.getText().toString().trim();
+            if (raw.isEmpty()) {
+                showTip("请先粘贴演讲稿内容", true);
+                return;
+            }
+            fullScript = raw;
+            fullScriptMode = true;
+            notesSourceName = "通篇提词";
+            persistCurrentDeckNotes();
+            renderNotesForCurrentPage();
+            dlg.dismiss();
+            showTip("已保存为通篇提词稿（左侧翻页，右侧自由滚动）", false);
+        }), weightLp(5, 0));
+
+        dlg.show();
+    }
+
+    /** KeyWake 自绘剧场风纯黑「编辑讲稿」弹窗（零系统原生 AlertDialog） */
     private void showEditNoteDialog() {
         while (notes.size() <= currentPage) notes.add("");
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+
+        TextView kicker = new TextView(this);
+        kicker.setText(fullScriptMode ? "EDIT FULL SCRIPT" : ("EDIT SLIDE " + (currentPage + 1)));
+        kicker.setTextColor(0xFF71717A);
+        kicker.setTextSize(10.5f);
+        kicker.setLetterSpacing(0.2f);
+        kicker.setTypeface(Typeface.MONOSPACE);
+        box.addView(kicker);
+
+        TextView title = new TextView(this);
+        title.setText(fullScriptMode ? "编辑通篇演讲稿" : ("编辑第 " + (currentPage + 1) + " 页演讲稿"));
+        title.setTextColor(0xFFFAFAFA);
+        title.setTextSize(19f);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        title.setPadding(0, dp(4), 0, dp(14));
+        box.addView(title);
+
         EditText et = new EditText(this);
-        et.setText(notes.get(currentPage));
-        et.setMinLines(6);
+        et.setText(fullScriptMode
+                ? ((fullScript != null && !fullScript.isEmpty()) ? fullScript : joinNotesList(notes))
+                : notes.get(currentPage));
+        et.setHint("输入或粘贴演讲稿内容...");
+        et.setHintTextColor(0xFF52525B);
+        et.setTextColor(0xFFFAFAFA);
+        et.setTextSize(14.5f);
+        et.setLineSpacing(dp(4), 1.15f);
+        et.setMinLines(8);
+        et.setMaxLines(14);
         et.setGravity(Gravity.TOP | Gravity.START);
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle("编辑第 " + (currentPage + 1) + " 页演讲稿")
-                .setView(et)
-                .setPositiveButton("保存", (d, w) -> {
-                    notes.set(currentPage, et.getText().toString().trim());
-                    PresenterNotesParser.saveNotes(this, notes, notesSourceName);
-                    renderNotesForCurrentPage();
-                    showTip("已保存第 " + (currentPage + 1) + " 页演讲稿", false);
-                })
-                .setNegativeButton("取消", null)
-                .show();
+        et.setPadding(dp(14), dp(12), dp(14), dp(12));
+        et.setBackground(surfaceBg(0xFF040406, 0xFF34343D, 12));
+        box.addView(et, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        Dialog dlg = createDarkDialog(box, 560);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bLp.topMargin = dp(16);
+        box.addView(btnRow, bLp);
+
+        btnRow.addView(makeActionBtn("取消", false, v -> dlg.dismiss()), weightLp(0, 5));
+        btnRow.addView(makeActionBtn("保存讲稿", true, v -> {
+            String txt = et.getText().toString().trim();
+            if (fullScriptMode) {
+                fullScript = txt;
+            } else {
+                notes.set(currentPage, txt);
+            }
+            persistCurrentDeckNotes();
+            renderNotesForCurrentPage();
+            dlg.dismiss();
+            showTip(fullScriptMode ? "已保存通篇演讲稿" : ("已保存第 " + (currentPage + 1) + " 页演讲稿"), false);
+        }), weightLp(5, 0));
+
+        dlg.show();
     }
 
     private void adjustFontSize(float delta) {
