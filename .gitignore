@@ -8,6 +8,8 @@ third_party/
 !KeyWake-USB/bin/keywake-win-amd64.exe
 KeyWake-USB/bin/key.json
 KeyWake-USB/*.log
+KeyWake-USB/videos/*
+!KeyWake-USB/videos/README.txt
 .keywake/key.json
 android/assets/default_key.json
 android/build/
