@@ -117,6 +117,9 @@ public class PresenterActivity extends Activity {
     private long lastDrawSendMs = 0L;
 
     // UI 控件
+    private LinearLayout leftPane, rightPane;
+    private boolean stageExpanded = false;
+    private ExpandIconButton expandStageBtn;
     private Button timerBtn, laserBtn, drawBtn, clearDrawBtn, sharpQuickBtn, notesModeBtn;
     private TextView modeStatusPill, inlineTipBar;
     private FrameLayout previewStageBox;
@@ -283,7 +286,7 @@ public class PresenterActivity extends Activity {
         root.addView(splitRow, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        LinearLayout leftPane = new LinearLayout(this);
+        leftPane = new LinearLayout(this);
         leftPane.setOrientation(LinearLayout.VERTICAL);
         leftPane.setPadding(dp(14), dp(14), dp(14), dp(14));
         leftPane.setBackground(surfaceBg(0xFF0B0B0E, 0xFF202026, 14));
@@ -293,7 +296,7 @@ public class PresenterActivity extends Activity {
 
         buildLeftStagePane(leftPane);
 
-        LinearLayout rightPane = new LinearLayout(this);
+        rightPane = new LinearLayout(this);
         rightPane.setOrientation(LinearLayout.VERTICAL);
         rightPane.setPadding(dp(16), dp(14), dp(16), dp(14));
         rightPane.setBackground(surfaceBg(0xFF0B0B0E, 0xFF202026, 14));
@@ -428,6 +431,14 @@ public class PresenterActivity extends Activity {
         });
         previewStageBox.addView(previewLaserView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // 课件预览区右下角：极简展开/收起按钮（纯本地放大课件隐藏讲稿，忘词时再点一下立刻看稿，大屏完全不受影响）
+        expandStageBtn = new ExpandIconButton(this);
+        expandStageBtn.setOnClickListener(v -> toggleStageExpanded());
+        FrameLayout.LayoutParams expLp = new FrameLayout.LayoutParams(dp(34), dp(34), Gravity.BOTTOM | Gravity.END);
+        expLp.rightMargin = dp(10);
+        expLp.bottomMargin = dp(10);
+        previewOuter.addView(expandStageBtn, expLp);
 
         // 底部区域：下一页缩略预览 + 翻页大按钮
         LinearLayout bottomRow = new LinearLayout(this);
@@ -1603,6 +1614,93 @@ public class PresenterActivity extends Activity {
 
     private int dp(int v) {
         return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private void toggleStageExpanded() {
+        stageExpanded = !stageExpanded;
+        if (rightPane != null) {
+            rightPane.setVisibility(stageExpanded ? View.GONE : View.VISIBLE);
+        }
+        if (leftPane != null && leftPane.getLayoutParams() instanceof LinearLayout.LayoutParams) {
+            LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) leftPane.getLayoutParams();
+            lp.rightMargin = stageExpanded ? 0 : dp(10);
+            leftPane.setLayoutParams(lp);
+        }
+        if (expandStageBtn != null) {
+            expandStageBtn.setExpanded(stageExpanded);
+        }
+    }
+
+    /** 自绘剧场风右下角展开/收起圆形小按钮（对角双三角全屏图标） */
+    private static final class ExpandIconButton extends View {
+        private boolean expanded = false;
+        private final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint iconPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final android.graphics.Path path = new android.graphics.Path();
+
+        ExpandIconButton(Context ctx) {
+            super(ctx);
+            setClickable(true);
+            setFocusable(true);
+            bgPaint.setColor(0xCC18181B);
+            borderPaint.setColor(0x66FAFAFA);
+            borderPaint.setStyle(Paint.Style.STROKE);
+            borderPaint.setStrokeWidth(ctx.getResources().getDisplayMetrics().density);
+            iconPaint.setColor(0xFFFAFAFA);
+            iconPaint.setStyle(Paint.Style.FILL);
+        }
+
+        void setExpanded(boolean exp) {
+            this.expanded = exp;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float w = getWidth(), h = getHeight();
+            float r = Math.min(w, h) * 0.5f - borderPaint.getStrokeWidth();
+            canvas.drawCircle(w * 0.5f, h * 0.5f, r, bgPaint);
+            canvas.drawCircle(w * 0.5f, h * 0.5f, r, borderPaint);
+
+            float pad = w * 0.30f;
+            float left = pad, top = pad, right = w - pad, bottom = h - pad;
+            float tri = (right - left) * 0.58f;
+            if (!expanded) {
+                // 向外展开（左上角 + 右下角实心对角双三角）
+                path.reset();
+                path.moveTo(left, top);
+                path.lineTo(left + tri, top);
+                path.lineTo(left, top + tri);
+                path.close();
+                canvas.drawPath(path, iconPaint);
+
+                path.reset();
+                path.moveTo(right, bottom);
+                path.lineTo(right - tri, bottom);
+                path.lineTo(right, bottom - tri);
+                path.close();
+                canvas.drawPath(path, iconPaint);
+            } else {
+                // 向内收起（指向中心的对角双三角）
+                float cx = w * 0.5f, cy = h * 0.5f;
+                float gap = w * 0.04f;
+                path.reset();
+                path.moveTo(cx - gap, cy - gap);
+                path.lineTo(cx - gap - tri * 0.85f, cy - gap);
+                path.lineTo(cx - gap, cy - gap - tri * 0.85f);
+                path.close();
+                canvas.drawPath(path, iconPaint);
+
+                path.reset();
+                path.moveTo(cx + gap, cy + gap);
+                path.lineTo(cx + gap + tri * 0.85f, cy + gap);
+                path.lineTo(cx + gap, cy + gap + tri * 0.85f);
+                path.close();
+                canvas.drawPath(path, iconPaint);
+            }
+        }
     }
 
     // ==================== 内部类：激光笔 + 红色手写笔标注浮层 View ====================
