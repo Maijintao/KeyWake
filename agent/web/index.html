@@ -102,6 +102,12 @@ html, body {
 .wait-btn:hover {
   background: #FFFFFF; color: #000000; border-color: #FFFFFF;
 }
+.wait-footer {
+  position: absolute; bottom: 26px; left: 50%; transform: translateX(-50%);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px; letter-spacing: 0.16em; color: rgba(255, 255, 255, 0.28);
+  user-select: none; white-space: nowrap;
+}
 
 #hud {
   position: fixed; top: 14px; left: 50%; transform: translateX(-50%); z-index: 25;
@@ -194,6 +200,7 @@ html, body {
   <div class="wait-actions">
     <button class="wait-btn" onclick="openPairModal()">绑定 / 重新绑定平板</button>
   </div>
+  <div class="wait-footer">github.com/Maijintao/KeyWake</div>
 </div>
 
 <div id="pairModal" onclick="if(event.target===this)closePairModal()">
