@@ -22,6 +22,9 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.os.VibratorManager;
 import android.provider.OpenableColumns;
 import android.view.Display;
 import android.view.Gravity;
@@ -89,19 +92,21 @@ public class PresenterActivity extends Activity {
     private float notesFontSize = 20f;
     private int prevRemoteScale = 1;
 
-    // 演讲计时器
+    // 演讲倒计时 / 正计时（跟随课件文件独立保存，支持预警震动与边缘轻闪）
+    private int timerTotalSec = 0;       // 0 表示正计时；>0 表示答辩倒计时总秒数
+    private int timerWarnSec = 60;       // 剩余秒数预警阈值（默认 60 秒，0 表示不预警）
+    private boolean warnTriggered = false;
+    private boolean overtimeTriggered = false;
     private boolean timerRunning = false;
     private long timerBaseMs = 0L;
     private long timerElapsedMs = 0L;
+    private View edgeFlashOverlay;
     private final Runnable timerTick = new Runnable() {
         @Override
         public void run() {
             if (!timerRunning) return;
-            long sec = (timerElapsedMs + (System.currentTimeMillis() - timerBaseMs)) / 1000L;
-            if (timerBtn != null) {
-                timerBtn.setText(String.format("%02d:%02d", sec / 60, sec % 60));
-            }
-            ui.postDelayed(this, 500L);
+            updateTimerDisplayAndAlerts();
+            ui.postDelayed(this, 250L);
         }
     };
 
@@ -164,6 +169,8 @@ public class PresenterActivity extends Activity {
             notes.addAll(savedBundle.pages);
             fullScript = savedBundle.fullScript;
             fullScriptMode = savedBundle.fullMode;
+            timerTotalSec = savedBundle.timerTotalSec;
+            timerWarnSec = savedBundle.timerWarnSec;
             notesSourceName = savedBundle.sourceName;
         } else {
             notes.add("欢迎使用 KeyWake 演讲者模式！\n\n"
@@ -266,8 +273,7 @@ public class PresenterActivity extends Activity {
         timerBtn = makeSmallBtn("00:00", false, v -> toggleTimer());
         timerBtn.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         timerBtn.setOnLongClickListener(v -> {
-            resetTimer();
-            showTip("计时器已归零", false);
+            showTimerConfigDialog();
             return true;
         });
         topBar.addView(timerBtn, marginLp(0, 0, 0, 0));
@@ -305,7 +311,23 @@ public class PresenterActivity extends Activity {
 
         buildNotesRightPane(rightPane);
 
-        setContentView(root);
+        // 最外层叠加透明边缘红闪提示层（仅平板本地可见，预警/到点时四周柔和轻闪，不拦截触摸）
+        FrameLayout outerHost = new FrameLayout(this);
+        outerHost.addView(root, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        edgeFlashOverlay = new View(this);
+        GradientDrawable flashFrame = new GradientDrawable();
+        flashFrame.setColor(Color.TRANSPARENT);
+        flashFrame.setStroke(dp(5), 0xFFE52521);
+        edgeFlashOverlay.setBackground(flashFrame);
+        edgeFlashOverlay.setAlpha(0f);
+        edgeFlashOverlay.setVisibility(View.GONE);
+        outerHost.addView(edgeFlashOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        setContentView(outerHost);
+        updateTimerDisplayAndAlerts();
     }
 
     private void buildLeftStagePane(LinearLayout leftPane) {
@@ -783,7 +805,7 @@ public class PresenterActivity extends Activity {
             importNotesFromUri(uri, name);
         } else if (requestCode == REQ_EXPORT_HTML) {
             String embedded = PresenterNotesParser.embedNotesIntoHtml(
-                    htmlContent, notes, fullScript, fullScriptMode, notesSourceName);
+                    htmlContent, notes, fullScript, fullScriptMode, notesSourceName, timerTotalSec, timerWarnSec);
             if (embedded != null && PresenterNotesParser.writeTextToUri(this, uri, embedded)) {
                 htmlContent = embedded;
                 currentDeckUri = uri;
@@ -991,6 +1013,9 @@ public class PresenterActivity extends Activity {
                 notes.addAll(embedded.pages);
                 fullScript = embedded.fullScript;
                 fullScriptMode = embedded.fullMode;
+                timerTotalSec = embedded.timerTotalSec;
+                timerWarnSec = embedded.timerWarnSec;
+                resetTimer();
                 notesSourceName = embedded.sourceName.isEmpty() ? (name + " (文件内嵌)") : embedded.sourceName;
                 deckRestoredSavedNotes = true;
                 restored = true;
@@ -1057,40 +1082,51 @@ public class PresenterActivity extends Activity {
         }, "KeyWake-NotesImport").start();
     }
 
-    /** 按文件唯一指纹（文件名 + 字节大小）隔离每份课件讲稿；切换新课件时务必先清空上一份内存讲稿，绝不串稿！ */
+    /** 按文件唯一指纹（文件名 + 字节大小）隔离每份课件讲稿与倒计时；切换新课件时务必先清空上一份内存状态，绝不串稿！ */
     private boolean restoreSavedNotesForDeck(String targetDeckKey) {
         notes.clear();
         fullScript = "";
         fullScriptMode = false;
+        timerTotalSec = 0;
+        timerWarnSec = 60;
         notesSourceName = "";
         deckRestoredSavedNotes = false;
 
-        if (targetDeckKey == null || targetDeckKey.trim().isEmpty()) return false;
+        if (targetDeckKey == null || targetDeckKey.trim().isEmpty()) {
+            resetTimer();
+            return false;
+        }
         PresenterNotesParser.NotesBundle b = PresenterNotesParser.loadBundleForDeck(this, targetDeckKey);
         if (b.found) {
             notes.addAll(b.pages);
             fullScript = b.fullScript;
             fullScriptMode = b.fullMode;
+            timerTotalSec = b.timerTotalSec;
+            timerWarnSec = b.timerWarnSec;
             notesSourceName = b.sourceName;
             deckRestoredSavedNotes = true;
+            resetTimer();
             return true;
         }
+        resetTimer();
         return false;
     }
 
-    /** 保存讲稿：所有格式按当前文件唯一指纹独立持久化；HTML 额外自动零侵入安全写回原 .html 文件本身 */
+    /** 保存讲稿与倒计时配置：所有格式按当前文件唯一指纹独立持久化；HTML 额外自动零侵入安全写回原 .html 文件本身 */
     private boolean persistCurrentDeckNotes() {
         String key = !currentDeckKey.isEmpty() ? currentDeckKey : deckName;
-        PresenterNotesParser.saveBundleForDeck(this, key, notes, fullScript, fullScriptMode, notesSourceName);
+        PresenterNotesParser.saveBundleForDeck(
+                this, key, notes, fullScript, fullScriptMode, notesSourceName, timerTotalSec, timerWarnSec);
         if (deckType == DECK_HTML && htmlContent != null && !htmlContent.isEmpty()) {
             String embedded = PresenterNotesParser.embedNotesIntoHtml(
-                    htmlContent, notes, fullScript, fullScriptMode, notesSourceName);
+                    htmlContent, notes, fullScript, fullScriptMode, notesSourceName, timerTotalSec, timerWarnSec);
             if (embedded != null) {
                 htmlContent = embedded;
                 if (currentDeckUri != null && PresenterNotesParser.writeTextToUri(this, currentDeckUri, embedded)) {
                     // 写回成功后文件大小会变化，顺手刷新当前文件指纹并同步保存，确保下次读取 100% 命中
                     currentDeckKey = buildDeckKey(currentDeckUri, deckName);
-                    PresenterNotesParser.saveBundleForDeck(this, currentDeckKey, notes, fullScript, fullScriptMode, notesSourceName);
+                    PresenterNotesParser.saveBundleForDeck(
+                            this, currentDeckKey, notes, fullScript, fullScriptMode, notesSourceName, timerTotalSec, timerWarnSec);
                     return true;
                 }
             }
@@ -1459,11 +1495,11 @@ public class PresenterActivity extends Activity {
             timerElapsedMs += System.currentTimeMillis() - timerBaseMs;
             timerRunning = false;
             ui.removeCallbacks(timerTick);
-            styleSmallBtn(timerBtn, false);
+            updateTimerDisplayAndAlerts();
         } else {
             timerBaseMs = System.currentTimeMillis();
             timerRunning = true;
-            styleSmallBtn(timerBtn, true);
+            updateTimerDisplayAndAlerts();
             ui.post(timerTick);
         }
     }
@@ -1471,11 +1507,232 @@ public class PresenterActivity extends Activity {
     private void resetTimer() {
         timerRunning = false;
         timerElapsedMs = 0L;
+        warnTriggered = false;
+        overtimeTriggered = false;
         ui.removeCallbacks(timerTick);
-        if (timerBtn != null) {
-            timerBtn.setText("00:00");
-            styleSmallBtn(timerBtn, false);
+        updateTimerDisplayAndAlerts();
+    }
+
+    private void updateTimerDisplayAndAlerts() {
+        if (timerBtn == null) return;
+        long elapsedMs = timerElapsedMs + (timerRunning ? (System.currentTimeMillis() - timerBaseMs) : 0L);
+        long elapsedSec = Math.max(0L, elapsedMs / 1000L);
+
+        if (timerTotalSec <= 0) {
+            timerBtn.setText(String.format("%02d:%02d", elapsedSec / 60, elapsedSec % 60));
+            styleSmallBtn(timerBtn, timerRunning);
+            return;
         }
+
+        long remSec = timerTotalSec - elapsedSec;
+        if (remSec > 0) {
+            timerBtn.setText(String.format("%02d:%02d", remSec / 60, remSec % 60));
+            boolean inWarn = timerWarnSec > 0 && remSec <= timerWarnSec;
+            if (inWarn && timerRunning && !warnTriggered) {
+                warnTriggered = true;
+                triggerHapticAndEdgeFlash(false);
+            }
+            if (inWarn) {
+                timerBtn.setBackground(surfaceBg(0xFF23180A, 0xFFF59E0B, 9));
+                timerBtn.setTextColor(0xFFFCD34D);
+            } else {
+                styleSmallBtn(timerBtn, timerRunning);
+            }
+        } else {
+            long overSec = -remSec;
+            timerBtn.setText(overSec == 0 ? "00:00" : String.format("+%02d:%02d", overSec / 60, overSec % 60));
+            if (timerRunning && !overtimeTriggered) {
+                overtimeTriggered = true;
+                triggerHapticAndEdgeFlash(true);
+            }
+            timerBtn.setBackground(surfaceBg(0xFF280D0F, 0xFFE52521, 9));
+            timerBtn.setTextColor(0xFFFCA5A5);
+        }
+    }
+
+    /** 到达预警阈值或倒计时归零时：轻微节奏震动 + 平板屏幕边缘柔和红闪（仅平板本地可见） */
+    private void triggerHapticAndEdgeFlash(boolean isOvertime) {
+        try {
+            long[] pattern = isOvertime
+                    ? new long[]{0, 140, 100, 140, 100, 220}
+                    : new long[]{0, 100, 110, 100};
+            if (Build.VERSION.SDK_INT >= 31) {
+                VibratorManager vm = (VibratorManager) getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+                if (vm != null) {
+                    vm.getDefaultVibrator().vibrate(VibrationEffect.createWaveform(pattern, -1));
+                }
+            } else {
+                Vibrator v = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+                if (v != null && v.hasVibrator()) {
+                    if (Build.VERSION.SDK_INT >= 26) {
+                        v.vibrate(VibrationEffect.createWaveform(pattern, -1));
+                    } else {
+                        v.vibrate(pattern, -1);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+
+        if (edgeFlashOverlay == null) return;
+        int pulses = isOvertime ? 3 : 2;
+        int borderColor = isOvertime ? 0xFFE52521 : 0xFFF59E0B;
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(Color.TRANSPARENT);
+        gd.setStroke(dp(5), borderColor);
+        edgeFlashOverlay.setBackground(gd);
+        edgeFlashOverlay.setVisibility(View.VISIBLE);
+        runEdgeFlashPulse(pulses);
+    }
+
+    private void runEdgeFlashPulse(int remaining) {
+        if (edgeFlashOverlay == null || remaining <= 0) {
+            if (edgeFlashOverlay != null) {
+                edgeFlashOverlay.setAlpha(0f);
+                edgeFlashOverlay.setVisibility(View.GONE);
+            }
+            return;
+        }
+        edgeFlashOverlay.animate().cancel();
+        edgeFlashOverlay.setAlpha(0f);
+        edgeFlashOverlay.animate()
+                .alpha(0.92f)
+                .setDuration(180L)
+                .withEndAction(() -> edgeFlashOverlay.animate()
+                        .alpha(0f)
+                        .setDuration(260L)
+                        .withEndAction(() -> runEdgeFlashPulse(remaining - 1))
+                        .start())
+                .start();
+    }
+
+    /** KeyWake 自绘剧场风纯黑「答辩倒计时设置」弹窗（长按右上角 xx:xx 打开，配置跟随当前课件文件） */
+    private void showTimerConfigDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+
+        TextView kicker = new TextView(this);
+        kicker.setText("DEFENSE TIMER");
+        kicker.setTextColor(0xFF71717A);
+        kicker.setTextSize(10.5f);
+        kicker.setLetterSpacing(0.2f);
+        kicker.setTypeface(Typeface.MONOSPACE);
+        box.addView(kicker);
+
+        TextView title = new TextView(this);
+        title.setText("答辩倒计时与节奏提醒");
+        title.setTextColor(0xFFFAFAFA);
+        title.setTextSize(19f);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        title.setPadding(0, dp(4), 0, dp(6));
+        box.addView(title);
+
+        TextView sub = new TextView(this);
+        String deckHint = deckName.isEmpty() ? "当前会话" : ("「" + deckName + "」");
+        sub.setText("设置自动跟随 " + deckHint + " 保存；短按右上角启停，长按随时修改");
+        sub.setTextColor(0xFF8E8E93);
+        sub.setTextSize(12f);
+        sub.setPadding(0, 0, 0, dp(14));
+        box.addView(sub);
+
+        final int[] pickedTotal = {timerTotalSec};
+        final int[] pickedWarn = {timerWarnSec};
+
+        TextView durLabel = new TextView(this);
+        durLabel.setText("答辩总时长");
+        durLabel.setTextColor(0xFFA1A1AA);
+        durLabel.setTextSize(12f);
+        durLabel.setPadding(0, 0, 0, dp(8));
+        box.addView(durLabel);
+
+        int[] presetTotals = {0, 180, 300, 480, 600, 900};
+        String[] presetLabels = {"正计时", "3 分钟", "5 分钟", "8 分钟", "10 分钟", "15 分钟"};
+        Button[] totalBtns = new Button[presetTotals.length];
+
+        LinearLayout totalRow1 = new LinearLayout(this);
+        totalRow1.setOrientation(LinearLayout.HORIZONTAL);
+        box.addView(totalRow1, marginLp(0, 0, 0, 6));
+        LinearLayout totalRow2 = new LinearLayout(this);
+        totalRow2.setOrientation(LinearLayout.HORIZONTAL);
+        box.addView(totalRow2, marginLp(0, 0, 0, 14));
+
+        Runnable refreshPickers = () -> {};
+        final Runnable[] refreshRef = {refreshPickers};
+
+        for (int i = 0; i < presetTotals.length; i++) {
+            final int secVal = presetTotals[i];
+            Button b = makeSmallBtn(presetLabels[i], false, v -> {
+                pickedTotal[0] = secVal;
+                refreshRef[0].run();
+            });
+            totalBtns[i] = b;
+            LinearLayout targetRow = i < 3 ? totalRow1 : totalRow2;
+            int col = i % 3;
+            targetRow.addView(b, weightLp(col == 0 ? 0 : 4, col == 2 ? 0 : 4));
+        }
+
+        TextView warnLabel = new TextView(this);
+        warnLabel.setText("震动 / 边缘闪红预警阈值");
+        warnLabel.setTextColor(0xFFA1A1AA);
+        warnLabel.setTextSize(12f);
+        warnLabel.setPadding(0, 0, 0, dp(8));
+        box.addView(warnLabel);
+
+        int[] presetWarns = {30, 60, 120, 0};
+        String[] warnLabels = {"剩 30 秒", "剩 1 分钟", "剩 2 分钟", "不预警"};
+        Button[] warnBtns = new Button[presetWarns.length];
+        LinearLayout warnRow = new LinearLayout(this);
+        warnRow.setOrientation(LinearLayout.HORIZONTAL);
+        box.addView(warnRow, marginLp(0, 0, 0, 18));
+
+        for (int i = 0; i < presetWarns.length; i++) {
+            final int wVal = presetWarns[i];
+            Button b = makeSmallBtn(warnLabels[i], false, v -> {
+                pickedWarn[0] = wVal;
+                refreshRef[0].run();
+            });
+            warnBtns[i] = b;
+            warnRow.addView(b, weightLp(i == 0 ? 0 : 4, i == presetWarns.length - 1 ? 0 : 4));
+        }
+
+        refreshRef[0] = () -> {
+            for (int i = 0; i < presetTotals.length; i++) {
+                styleSmallBtn(totalBtns[i], pickedTotal[0] == presetTotals[i]);
+            }
+            for (int i = 0; i < presetWarns.length; i++) {
+                styleSmallBtn(warnBtns[i], pickedWarn[0] == presetWarns[i]);
+            }
+            warnRow.setAlpha(pickedTotal[0] > 0 ? 1.0f : 0.35f);
+        };
+        refreshRef[0].run();
+
+        Dialog dlg = createDarkDialog(box, 480);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        box.addView(btnRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        btnRow.addView(makeActionBtn("重置计时", false, v -> {
+            resetTimer();
+            dlg.dismiss();
+            showTip("计时器已重置", false);
+        }), weightLp(0, 5));
+
+        btnRow.addView(makeActionBtn("保存设置", true, v -> {
+            timerTotalSec = pickedTotal[0];
+            timerWarnSec = pickedWarn[0];
+            resetTimer();
+            boolean wroteHtml = persistCurrentDeckNotes();
+            dlg.dismiss();
+            String msg = timerTotalSec <= 0
+                    ? "已切换为正计时"
+                    : ("已设倒计时 " + (timerTotalSec / 60) + " 分钟"
+                            + (timerWarnSec > 0 ? ("（剩 " + (timerWarnSec >= 60 ? (timerWarnSec / 60 + " 分钟") : (timerWarnSec + " 秒")) + " 震动提醒）") : ""));
+            showTip(msg + (wroteHtml ? " · 已写入 HTML" : ""), false);
+        }), weightLp(5, 0));
+
+        dlg.show();
     }
 
     private void closePdfResources() {

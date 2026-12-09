@@ -30,16 +30,20 @@ public final class PresenterNotesParser {
     private static final String KEY_NOTES_JSON = "notes_json";
     private static final String KEY_FULL_SCRIPT = "full_script";
     private static final String KEY_FULL_MODE = "full_mode";
+    private static final String KEY_TIMER_TOTAL_SEC = "timer_total_sec";
+    private static final String KEY_TIMER_WARN_SEC = "timer_warn_sec";
     private static final String KEY_FONT_SIZE = "font_size";
     private static final String KEY_SOURCE_NAME = "source_name";
     private static final String HTML_MARKER_START = "<!-- KEYWAKE_NOTES_START -->";
     private static final String HTML_MARKER_END = "<!-- KEYWAKE_NOTES_END -->";
 
-    /** 单个课件关联的完整讲稿包（逐页数组 + 通篇全文 + 模式） */
+    /** 单个课件关联的完整讲稿与倒计时包（逐页数组 + 通篇全文 + 模式 + 答辩时长/预警阈值） */
     public static final class NotesBundle {
         public final List<String> pages = new ArrayList<>();
         public String fullScript = "";
         public boolean fullMode = false;
+        public int timerTotalSec = 0;
+        public int timerWarnSec = 60;
         public String sourceName = "";
         public boolean found = false;
     }
@@ -195,9 +199,15 @@ public final class PresenterNotesParser {
         return "deck_" + Integer.toHexString(deckName.trim().toLowerCase().hashCode()) + "_";
     }
 
-    /** 按课件名持久化保存讲稿（同时更新默认最近讲稿），不同课件彩排互不覆盖 */
+    /** 按课件名持久化保存讲稿与倒计时配置（同时更新默认最近配置），不同课件彩排互不覆盖 */
     public static void saveBundleForDeck(
             Context ctx, String deckName, List<String> notes, String fullScript, boolean fullMode, String sourceName) {
+        saveBundleForDeck(ctx, deckName, notes, fullScript, fullMode, sourceName, 0, 60);
+    }
+
+    public static void saveBundleForDeck(
+            Context ctx, String deckName, List<String> notes, String fullScript, boolean fullMode,
+            String sourceName, int timerTotalSec, int timerWarnSec) {
         JSONArray arr = new JSONArray();
         if (notes != null) {
             for (String s : notes) arr.put(s == null ? "" : s);
@@ -205,10 +215,14 @@ public final class PresenterNotesParser {
         String json = arr.toString();
         String safeFull = fullScript == null ? "" : fullScript;
         String safeSrc = sourceName == null ? "" : sourceName;
+        int safeTotal = Math.max(0, timerTotalSec);
+        int safeWarn = Math.max(0, timerWarnSec);
         SharedPreferences.Editor ed = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit();
         ed.putString(KEY_NOTES_JSON, json)
                 .putString(KEY_FULL_SCRIPT, safeFull)
                 .putBoolean(KEY_FULL_MODE, fullMode)
+                .putInt(KEY_TIMER_TOTAL_SEC, safeTotal)
+                .putInt(KEY_TIMER_WARN_SEC, safeWarn)
                 .putString(KEY_SOURCE_NAME, safeSrc);
         String pfx = deckPrefix(deckName);
         if (!pfx.isEmpty()) {
@@ -216,12 +230,14 @@ public final class PresenterNotesParser {
                     .putString(pfx + KEY_NOTES_JSON, json)
                     .putString(pfx + KEY_FULL_SCRIPT, safeFull)
                     .putBoolean(pfx + KEY_FULL_MODE, fullMode)
+                    .putInt(pfx + KEY_TIMER_TOTAL_SEC, safeTotal)
+                    .putInt(pfx + KEY_TIMER_WARN_SEC, safeWarn)
                     .putString(pfx + KEY_SOURCE_NAME, safeSrc);
         }
         ed.apply();
     }
 
-    /** 按课件名读取已保存的讲稿包；若该课件从未保存过，found 为 false */
+    /** 按课件名读取已保存的讲稿与倒计时包；若该课件从未保存过，found 为 false */
     public static NotesBundle loadBundleForDeck(Context ctx, String deckName) {
         NotesBundle b = new NotesBundle();
         SharedPreferences sp = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
@@ -234,16 +250,21 @@ public final class PresenterNotesParser {
             parseJsonIntoList(sp.getString(pfx + KEY_NOTES_JSON, ""), b.pages);
             b.fullScript = sp.getString(pfx + KEY_FULL_SCRIPT, "");
             b.fullMode = sp.getBoolean(pfx + KEY_FULL_MODE, false);
+            b.timerTotalSec = sp.getInt(pfx + KEY_TIMER_TOTAL_SEC, 0);
+            b.timerWarnSec = sp.getInt(pfx + KEY_TIMER_WARN_SEC, 60);
             b.sourceName = sp.getString(pfx + KEY_SOURCE_NAME, "");
             return b;
         }
         String json = sp.getString(KEY_NOTES_JSON, "");
         String full = sp.getString(KEY_FULL_SCRIPT, "");
-        if ((json != null && !json.isEmpty()) || (full != null && !full.isEmpty())) {
+        int totalSec = sp.getInt(KEY_TIMER_TOTAL_SEC, 0);
+        if ((json != null && !json.isEmpty()) || (full != null && !full.isEmpty()) || totalSec > 0) {
             b.found = true;
             parseJsonIntoList(json, b.pages);
             b.fullScript = full == null ? "" : full;
             b.fullMode = sp.getBoolean(KEY_FULL_MODE, false);
+            b.timerTotalSec = totalSec;
+            b.timerWarnSec = sp.getInt(KEY_TIMER_WARN_SEC, 60);
             b.sourceName = sp.getString(KEY_SOURCE_NAME, "");
         }
         return b;
@@ -289,6 +310,8 @@ public final class PresenterNotesParser {
             }
             b.fullScript = obj.optString("fullScript", "");
             b.fullMode = obj.optBoolean("fullMode", false);
+            b.timerTotalSec = obj.optInt("timerTotalSec", 0);
+            b.timerWarnSec = obj.optInt("timerWarnSec", 60);
             b.sourceName = obj.optString("sourceName", "HTML 内嵌讲稿");
             b.found = true;
         } catch (Exception ignored) {
@@ -297,17 +320,25 @@ public final class PresenterNotesParser {
     }
 
     /**
-     * 零侵入将讲稿安全内嵌至 HTML 文件（使用 W3C 标准惰性 <script type="application/json">），
+     * 零侵入将讲稿与倒计时配置安全内嵌至 HTML 文件（使用 W3C 标准惰性 <script type="application/json">），
      * 并在返回前执行反向解析校验，彻底保证绝不破坏原 HTML 的任何排版与脚本。
      */
     public static String embedNotesIntoHtml(
             String rawHtml, List<String> pages, String fullScript, boolean fullMode, String sourceName) {
+        return embedNotesIntoHtml(rawHtml, pages, fullScript, fullMode, sourceName, 0, 60);
+    }
+
+    public static String embedNotesIntoHtml(
+            String rawHtml, List<String> pages, String fullScript, boolean fullMode,
+            String sourceName, int timerTotalSec, int timerWarnSec) {
         if (rawHtml == null || rawHtml.isEmpty()) return null;
         try {
             org.json.JSONObject obj = new org.json.JSONObject();
             obj.put("v", 1);
             obj.put("fullMode", fullMode);
             obj.put("fullScript", fullScript == null ? "" : fullScript);
+            obj.put("timerTotalSec", Math.max(0, timerTotalSec));
+            obj.put("timerWarnSec", Math.max(0, timerWarnSec));
             obj.put("sourceName", sourceName == null ? "" : sourceName);
             JSONArray arr = new JSONArray();
             if (pages != null) {
