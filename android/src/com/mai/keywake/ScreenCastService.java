@@ -536,7 +536,7 @@ public class ScreenCastService extends Service {
 
     /**
      * 控制台隐私遮罩联动：
-     * - 当平板停留在 KeyWake 主控页时（visible=true 且未在副屏演讲者模式），通知电脑大屏切为黑底白字 WAITING FOR SIGNAL 遮挡主控界面；
+     * - 当平板停留在 KeyWake 主控页时（visible=true 且未在副屏演讲者模式），通知电脑大屏切为黑底白字 WAIT A MOMENT 遮挡主控界面；
      * - 当用户退出主页（切回桌面 / 打开其他 App / 进入演讲者模式）时立即解除遮罩！
      */
     public static void setMainUiVisible(boolean visible) {
@@ -1307,7 +1307,7 @@ public class ScreenCastService extends Service {
                 if (cfg != null) {
                     try { client.sendBinary(cfg, 0, cfg.length); } catch (Exception ignored) {}
                 }
-                // 握手完成瞬间同步控制台隐私遮罩态：若平板还停在 KeyWake 主控页，立即遮挡为 WAITING FOR SIGNAL（0 秒露控！）
+                // 握手完成瞬间同步控制台隐私遮罩态：若平板还停在 KeyWake 主控页，立即遮挡为 WAIT A MOMENT（0 秒露控！）
                 if (sMainUiVisible && !sStageMode) {
                     try { client.sendText("{\"type\":\"remote_cmd\",\"cmd\":\"standby\",\"active\":true}"); } catch (Exception ignored) {}
                 }
