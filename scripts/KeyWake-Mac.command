@@ -26,8 +26,8 @@ trap cleanup EXIT INT TERM
 # 仅拷贝瘦身后的核心二进制（~6.5MB），不再预拷贝 38MB cloudflared，慢速 USB 2.0 U 盘启动提速 7 倍！
 cp "$SRC_BIN" "$TMP_DIR/keywake"
 chmod +x "$TMP_DIR/keywake"
-CF_ARG=()
 if [ -f "$SRC_CF" ]; then
-  CF_ARG=(-cf "$SRC_CF")
+  "$TMP_DIR/keywake" -key "$KEY_FILE" -usb "$USB_ROOT" -cf "$SRC_CF"
+else
+  "$TMP_DIR/keywake" -key "$KEY_FILE" -usb "$USB_ROOT"
 fi
-"$TMP_DIR/keywake" -key "$KEY_FILE" -usb "$USB_ROOT" "${CF_ARG[@]}"
