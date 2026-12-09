@@ -577,12 +577,14 @@ public class ScreenCastService extends Service {
             overlayRoot = new FrameLayout(this);
             overlayHandleLine = new View(this);
             GradientDrawable lineBg = new GradientDrawable();
-            lineBg.setColor(0x52FFFFFF);
-            lineBg.setCornerRadius(Math.round(3 * d));
+            // 深灰黑底 + 浅白细边：无论在白色网页/文档还是深色代码/黑底 App 上都清晰可见且克制不突兀
+            lineBg.setColor(0xB818181B);
+            lineBg.setStroke(Math.max(1, Math.round(1f * d)), 0x99FAFAFA);
+            lineBg.setCornerRadius(Math.round(4 * d));
             overlayHandleLine.setBackground(lineBg);
             FrameLayout.LayoutParams lineLp = new FrameLayout.LayoutParams(
-                    Math.round(3.5f * d), Math.round(44 * d), Gravity.END | Gravity.CENTER_VERTICAL);
-            lineLp.rightMargin = Math.round(2 * d);
+                    Math.round(6f * d), Math.round(52 * d), Gravity.END | Gravity.CENTER_VERTICAL);
+            lineLp.rightMargin = Math.round(3 * d);
             overlayRoot.addView(overlayHandleLine, lineLp);
 
             overlayPillText = new TextView(this);
@@ -606,8 +608,8 @@ public class ScreenCastService extends Service {
                     ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                     : WindowManager.LayoutParams.TYPE_PHONE;
             overlayLp = new WindowManager.LayoutParams(
-                    Math.round(18 * d),
-                    Math.round(60 * d),
+                    Math.round(22 * d),
+                    Math.round(68 * d),
                     type,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                             | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
@@ -667,8 +669,8 @@ public class ScreenCastService extends Service {
         } else {
             overlayPillText.setVisibility(View.GONE);
             overlayHandleLine.setVisibility(View.VISIBLE);
-            overlayLp.width = Math.round(18 * d);
-            overlayLp.height = Math.round(60 * d);
+            overlayLp.width = Math.round(22 * d);
+            overlayLp.height = Math.round(68 * d);
         }
         try { overlayWm.updateViewLayout(overlayRoot, overlayLp); } catch (Exception ignored) {}
     }
@@ -1104,6 +1106,7 @@ public class ScreenCastService extends Service {
                                     handshakeLatch.notifyAll();
                                 }
                                 refreshLiveStatusLine();
+                                mainHandler.post(ScreenCastService.this::syncPrivacyOverlayState);
                             } else if ("pong".equals(type)) {
                                 long sentTs = obj.optLong("ts", 0L);
                                 lastPongAt = System.currentTimeMillis();
@@ -1111,6 +1114,7 @@ public class ScreenCastService extends Service {
                                 lastRxFps = obj.optLong("rx_fps", 0L);
                                 lastViewers = obj.optInt("viewers", 0);
                                 refreshLiveStatusLine();
+                                mainHandler.post(ScreenCastService.this::syncPrivacyOverlayState);
                             } else if ("ack".equals(type)) {
                                 long seq = obj.optLong("seq", 0L);
                                 if (seq > ackedFrameSeq) ackedFrameSeq = seq;
