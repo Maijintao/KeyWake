@@ -110,12 +110,14 @@ public class PresenterActivity extends Activity {
     private int stageWidth = 1920;
     private int stageHeight = 1080;
 
-    // 激光笔状态
+    // 激光笔与红色手写笔状态（互斥）
     private boolean laserEnabled = false;
+    private boolean drawEnabled = false;
     private long lastLaserSendMs = 0L;
+    private long lastDrawSendMs = 0L;
 
     // UI 控件
-    private Button timerBtn, laserBtn, sharpQuickBtn, notesModeBtn;
+    private Button timerBtn, laserBtn, drawBtn, clearDrawBtn, sharpQuickBtn, notesModeBtn;
     private TextView modeStatusPill, inlineTipBar;
     private FrameLayout previewStageBox;
     private ImageView pdfPreviewView, nextPreviewView;
@@ -207,6 +209,7 @@ public class PresenterActivity extends Activity {
         ui.removeCallbacks(hideTipTask);
         dismissStagePresentation();
         if (ScreenCastService.isRunning()) {
+            ScreenCastService.sendDrawCmd("clear", 0f, 0f);
             ScreenCastService.sendHtmlCloseCmd();
             ScreenCastService.setStageMode(false, null);
             ScreenCastService.setRemoteScaleDirect(prevRemoteScale);
@@ -308,20 +311,35 @@ public class PresenterActivity extends Activity {
         deckTools.setGravity(Gravity.CENTER_VERTICAL);
         leftPane.addView(deckTools, marginLp(0, 0, 0, 10));
 
-        deckTools.addView(makeSmallBtn("打开课件 (PPTX / PDF / HTML)", true, v -> pickDeckFile()), marginLp(0, 0, 8, 0));
+        deckTools.addView(makeSmallBtn("打开课件", true, v -> pickDeckFile()), marginLp(0, 0, 6, 0));
         laserBtn = makeSmallBtn("激光笔 · 关", false, v -> {
             laserEnabled = !laserEnabled;
-            laserBtn.setText(laserEnabled ? "激光笔 · 开" : "激光笔 · 关");
-            if (laserEnabled) {
-                laserBtn.setBackground(surfaceBg(0xFF1A0D0E, 0xFFE52521, 9));
-                laserBtn.setTextColor(0xFFFCA5A5);
-            } else {
-                styleSmallBtn(laserBtn, false);
-                updateLaserNormalized(-1f, -1f);
+            if (laserEnabled && drawEnabled) {
+                drawEnabled = false;
+                updateDrawToolButtons();
             }
+            updateDrawToolButtons();
+            if (!laserEnabled) updateLaserNormalized(-1f, -1f);
             showTip(laserEnabled ? "激光笔已开启：在左侧画面按住拖动同步到大屏" : "已关闭激光笔", false);
         });
-        deckTools.addView(laserBtn, marginLp(0, 0, 0, 0));
+        deckTools.addView(laserBtn, marginLp(0, 0, 6, 0));
+
+        drawBtn = makeSmallBtn("画笔 · 关", false, v -> {
+            drawEnabled = !drawEnabled;
+            if (drawEnabled && laserEnabled) {
+                laserEnabled = false;
+                updateLaserNormalized(-1f, -1f);
+            }
+            updateDrawToolButtons();
+            showTip(drawEnabled ? "红色手写笔已开启：直接在左侧画面圈画重点（翻页自动清屏）" : "已关闭红色手写笔", false);
+        });
+        deckTools.addView(drawBtn, marginLp(0, 0, 6, 0));
+
+        clearDrawBtn = makeSmallBtn("清屏", false, v -> {
+            clearAllDrawings();
+            showTip("已清除当前页红色标注", false);
+        });
+        deckTools.addView(clearDrawBtn, marginLp(0, 0, 0, 0));
 
         // 左侧 16:9 居中预览容器（纯黑画框 + 极细边线）
         FrameLayout previewOuter = new FrameLayout(this);
@@ -380,13 +398,26 @@ public class PresenterActivity extends Activity {
 
         previewLaserView = new LaserOverlayView(this);
         previewLaserView.setOnTouchListener((v, ev) -> {
-            if (!laserEnabled) return false;
+            if (!laserEnabled && !drawEnabled) return false;
             int w = v.getWidth(), h = v.getHeight();
             if (w <= 0 || h <= 0) return false;
             int action = ev.getActionMasked();
+            float nx = Math.max(0f, Math.min(1f, ev.getX() / w));
+            float ny = Math.max(0f, Math.min(1f, ev.getY() / h));
+            if (drawEnabled) {
+                if (action == MotionEvent.ACTION_DOWN) {
+                    handleDrawNormalized("start", nx, ny);
+                    return true;
+                } else if (action == MotionEvent.ACTION_MOVE) {
+                    handleDrawNormalized("move", nx, ny);
+                    return true;
+                } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    handleDrawNormalized("end", nx, ny);
+                    return true;
+                }
+                return false;
+            }
             if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE) {
-                float nx = Math.max(0f, Math.min(1f, ev.getX() / w));
-                float ny = Math.max(0f, Math.min(1f, ev.getY() / h));
                 updateLaserNormalized(nx, ny);
                 return true;
             } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
@@ -599,6 +630,60 @@ public class PresenterActivity extends Activity {
         } else {
             stagePresentation.showIdleCover("KEYWAKE 演讲者模式");
         }
+    }
+
+    private void updateDrawToolButtons() {
+        if (laserBtn != null) {
+            laserBtn.setText(laserEnabled ? "激光笔 · 开" : "激光笔 · 关");
+            if (laserEnabled) {
+                laserBtn.setBackground(surfaceBg(0xFF1A0D0E, 0xFFE52521, 9));
+                laserBtn.setTextColor(0xFFFCA5A5);
+            } else {
+                styleSmallBtn(laserBtn, false);
+            }
+        }
+        if (drawBtn != null) {
+            drawBtn.setText(drawEnabled ? "画笔 · 开" : "画笔 · 关");
+            if (drawEnabled) {
+                drawBtn.setBackground(surfaceBg(0xFF1A0D0E, 0xFFE52521, 9));
+                drawBtn.setTextColor(0xFFFCA5A5);
+            } else {
+                styleSmallBtn(drawBtn, false);
+            }
+        }
+    }
+
+    private void handleDrawNormalized(String phase, float nx, float ny) {
+        if ("start".equals(phase)) {
+            if (previewLaserView != null) previewLaserView.startStroke(nx, ny);
+            if (deckType == DECK_HTML) {
+                ScreenCastService.sendDrawCmd("start", nx, ny);
+            } else if (stagePresentation != null) {
+                stagePresentation.startStroke(nx, ny);
+            }
+            lastDrawSendMs = System.currentTimeMillis();
+        } else if ("move".equals(phase)) {
+            if (previewLaserView != null) previewLaserView.appendStroke(nx, ny);
+            if (deckType == DECK_HTML) {
+                long now = System.currentTimeMillis();
+                if (now - lastDrawSendMs >= 14L) {
+                    lastDrawSendMs = now;
+                    ScreenCastService.sendDrawCmd("move", nx, ny);
+                }
+            } else if (stagePresentation != null) {
+                stagePresentation.appendStroke(nx, ny);
+            }
+        } else if ("end".equals(phase)) {
+            if (deckType == DECK_HTML) {
+                ScreenCastService.sendDrawCmd("end", nx, ny);
+            }
+        }
+    }
+
+    private void clearAllDrawings() {
+        if (previewLaserView != null) previewLaserView.clearStrokes();
+        if (stagePresentation != null) stagePresentation.clearStrokes();
+        ScreenCastService.sendDrawCmd("clear", 0f, 0f);
     }
 
     private void updateLaserNormalized(float nx, float ny) {
@@ -1030,6 +1115,7 @@ public class PresenterActivity extends Activity {
     // ==================== 翻页与演讲稿联动 ====================
 
     private void stepPage(int delta) {
+        clearAllDrawings();
         if (deckType == DECK_PPTX && !pptxHtmlPages.isEmpty()) {
             int next = Math.max(0, Math.min(pptxHtmlPages.size() - 1, currentPage + delta));
             if (next != currentPage) {
@@ -1519,17 +1605,31 @@ public class PresenterActivity extends Activity {
         return Math.round(v * getResources().getDisplayMetrics().density);
     }
 
-    // ==================== 内部类：激光笔浮层 View ====================
+    // ==================== 内部类：激光笔 + 红色手写笔标注浮层 View ====================
 
     private static final class LaserOverlayView extends View {
         private float normX = -1f, normY = -1f;
         private final Paint outerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint corePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint strokeGlowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final List<List<float[]>> strokes = new ArrayList<>();
+        private final android.graphics.Path reusePath = new android.graphics.Path();
 
         LaserOverlayView(Context ctx) {
             super(ctx);
             outerPaint.setColor(0x55FF1E18);
             corePaint.setColor(0xFFFF2B24);
+
+            strokeGlowPaint.setColor(0x44FF2B24);
+            strokeGlowPaint.setStyle(Paint.Style.STROKE);
+            strokeGlowPaint.setStrokeCap(Paint.Cap.ROUND);
+            strokeGlowPaint.setStrokeJoin(Paint.Join.ROUND);
+
+            strokePaint.setColor(0xFFFF2B24);
+            strokePaint.setStyle(Paint.Style.STROKE);
+            strokePaint.setStrokeCap(Paint.Cap.ROUND);
+            strokePaint.setStrokeJoin(Paint.Join.ROUND);
         }
 
         void setLaserPoint(float nx, float ny) {
@@ -1538,15 +1638,64 @@ public class PresenterActivity extends Activity {
             invalidate();
         }
 
+        void startStroke(float nx, float ny) {
+            List<float[]> s = new ArrayList<>();
+            s.add(new float[]{nx, ny});
+            strokes.add(s);
+            invalidate();
+        }
+
+        void appendStroke(float nx, float ny) {
+            if (strokes.isEmpty()) {
+                startStroke(nx, ny);
+                return;
+            }
+            strokes.get(strokes.size() - 1).add(new float[]{nx, ny});
+            invalidate();
+        }
+
+        void clearStrokes() {
+            if (strokes.isEmpty()) return;
+            strokes.clear();
+            invalidate();
+        }
+
         @Override
         protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
-            if (normX < 0f || normY < 0f) return;
-            float cx = normX * getWidth();
-            float cy = normY * getHeight();
-            float baseR = Math.max(8f, Math.min(getWidth(), getHeight()) * 0.015f);
-            canvas.drawCircle(cx, cy, baseR * 2.1f, outerPaint);
-            canvas.drawCircle(cx, cy, baseR, corePaint);
+            int w = getWidth();
+            int h = getHeight();
+            if (w <= 0 || h <= 0) return;
+
+            if (!strokes.isEmpty()) {
+                float baseStroke = Math.max(3.5f, Math.min(w, h) * 0.0055f);
+                strokeGlowPaint.setStrokeWidth(baseStroke * 2.2f);
+                strokePaint.setStrokeWidth(baseStroke);
+                for (List<float[]> pts : strokes) {
+                    if (pts.isEmpty()) continue;
+                    if (pts.size() == 1) {
+                        float x = pts.get(0)[0] * w;
+                        float y = pts.get(0)[1] * h;
+                        canvas.drawCircle(x, y, baseStroke * 0.6f, corePaint);
+                        continue;
+                    }
+                    reusePath.reset();
+                    reusePath.moveTo(pts.get(0)[0] * w, pts.get(0)[1] * h);
+                    for (int i = 1; i < pts.size(); i++) {
+                        reusePath.lineTo(pts.get(i)[0] * w, pts.get(i)[1] * h);
+                    }
+                    canvas.drawPath(reusePath, strokeGlowPaint);
+                    canvas.drawPath(reusePath, strokePaint);
+                }
+            }
+
+            if (normX >= 0f && normY >= 0f) {
+                float cx = normX * w;
+                float cy = normY * h;
+                float baseR = Math.max(8f, Math.min(w, h) * 0.015f);
+                canvas.drawCircle(cx, cy, baseR * 2.1f, outerPaint);
+                canvas.drawCircle(cx, cy, baseR, corePaint);
+            }
         }
     }
 
@@ -1626,6 +1775,18 @@ public class PresenterActivity extends Activity {
 
         void setLaserPoint(float nx, float ny) {
             if (stageLaser != null) stageLaser.setLaserPoint(nx, ny);
+        }
+
+        void startStroke(float nx, float ny) {
+            if (stageLaser != null) stageLaser.startStroke(nx, ny);
+        }
+
+        void appendStroke(float nx, float ny) {
+            if (stageLaser != null) stageLaser.appendStroke(nx, ny);
+        }
+
+        void clearStrokes() {
+            if (stageLaser != null) stageLaser.clearStrokes();
         }
     }
 }

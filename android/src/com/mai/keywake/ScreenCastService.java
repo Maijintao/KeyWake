@@ -804,6 +804,25 @@ public class ScreenCastService extends Service {
         }, "KeyWake-Laser").start();
     }
 
+    private static final java.util.concurrent.ExecutorService sDrawExecutor =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
+
+    /** 有序发送红色手写笔标注点（phase: start / move / end / clear），确保大屏笔迹连线顺序 100% 准确 */
+    public static void sendDrawCmd(String phase, float nx, float ny) {
+        ScreenCastService svc = sInstance;
+        if (svc == null || !sRunning || !sHandshakeOk) return;
+        WsClient c = svc.wsClient;
+        if (c == null || !c.isConnected()) return;
+        final String payload = String.format(java.util.Locale.US,
+                "{\"type\":\"remote_cmd\",\"cmd\":\"draw\",\"phase\":\"%s\",\"x\":%.4f,\"y\":%.4f}",
+                phase, nx, ny);
+        sDrawExecutor.execute(() -> {
+            try {
+                c.sendText(payload);
+            } catch (Exception ignored) {}
+        });
+    }
+
     /** 直接设置大屏铺满比例（0=完整满屏不裁切, 1=零黑边cover, 2=全屏拉伸） */
     public static void setRemoteScaleDirect(int scaleMode) {
         ScreenCastService svc = sInstance;

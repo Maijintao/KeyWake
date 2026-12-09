@@ -66,6 +66,10 @@ html, body {
   border-radius: 50%; background: radial-gradient(circle, #ff2b24 0%, #ff2b24 45%, rgba(255,30,24,0.35) 70%, rgba(255,30,24,0) 100%);
   box-shadow: 0 0 18px rgba(255, 30, 24, 0.9);
 }
+#annotCanvas {
+  position: fixed; inset: 0; width: 100vw; height: 100vh;
+  z-index: 21; pointer-events: none;
+}
 
 #waiting {
   position: fixed; inset: 0; z-index: 10; display: flex; flex-direction: column;
@@ -180,6 +184,7 @@ html, body {
 <div id="standbyCurtain"><div class="standby-text">WAITING FOR SIGNAL</div></div>
 <iframe id="htmlStage" sandbox="allow-scripts allow-same-origin allow-forms allow-popups"></iframe>
 <div id="videoStage"><video id="usbVideoEl" playsinline preload="auto"></video></div>
+<canvas id="annotCanvas"></canvas>
 <div id="laserDot"></div>
 
 <div id="waiting">
@@ -594,6 +599,8 @@ function handleRemoteCmd(msg) {
     stepNativeHtmlStage((msg.dir || 1) > 0);
   } else if (cmd === 'laser') {
     updateLaserDot(msg.x, msg.y);
+  } else if (cmd === 'draw') {
+    handleAnnotDraw(msg.phase || '', msg.x, msg.y);
   } else if (cmd === 'standby') {
     setStandbyCurtain(!!msg.active);
   } else if (cmd === 'video_open') {
@@ -757,6 +764,70 @@ function closeNativeHtmlStage() {
   htmlStageEl.classList.remove('active');
   htmlStageEl.src = 'about:blank';
   laserDotEl.style.display = 'none';
+  handleAnnotDraw('clear', 0, 0);
+}
+
+const annotCanvasEl = document.getElementById('annotCanvas');
+const annotCtx = annotCanvasEl ? annotCanvasEl.getContext('2d') : null;
+let annotDrawing = false;
+let annotLastX = 0;
+let annotLastY = 0;
+
+function resizeAnnotCanvas() {
+  if (!annotCanvasEl || !annotCtx) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.max(1, Math.round(window.innerWidth * dpr));
+  const h = Math.max(1, Math.round(window.innerHeight * dpr));
+  if (annotCanvasEl.width !== w || annotCanvasEl.height !== h) {
+    annotCanvasEl.width = w;
+    annotCanvasEl.height = h;
+    annotCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+}
+window.addEventListener('resize', resizeAnnotCanvas);
+resizeAnnotCanvas();
+
+function handleAnnotDraw(phase, nx, ny) {
+  if (!annotCanvasEl || !annotCtx) return;
+  resizeAnnotCanvas();
+  if (phase === 'clear') {
+    annotDrawing = false;
+    annotCtx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+    return;
+  }
+  const px = Number(nx) * window.innerWidth;
+  const py = Number(ny) * window.innerHeight;
+  if (!isFinite(px) || !isFinite(py)) return;
+  annotCtx.strokeStyle = '#FF2B24';
+  annotCtx.lineWidth = Math.max(3.5, Math.min(6, window.innerWidth * 0.0028));
+  annotCtx.lineCap = 'round';
+  annotCtx.lineJoin = 'round';
+  annotCtx.shadowColor = 'rgba(255, 43, 36, 0.55)';
+  annotCtx.shadowBlur = 6;
+  if (phase === 'start') {
+    annotDrawing = true;
+    annotLastX = px;
+    annotLastY = py;
+    annotCtx.beginPath();
+    annotCtx.moveTo(px, py);
+    annotCtx.lineTo(px + 0.1, py + 0.1);
+    annotCtx.stroke();
+  } else if (phase === 'move') {
+    if (!annotDrawing) {
+      annotDrawing = true;
+      annotLastX = px;
+      annotLastY = py;
+      return;
+    }
+    annotCtx.beginPath();
+    annotCtx.moveTo(annotLastX, annotLastY);
+    annotCtx.lineTo(px, py);
+    annotCtx.stroke();
+    annotLastX = px;
+    annotLastY = py;
+  } else if (phase === 'end') {
+    annotDrawing = false;
+  }
 }
 
 function stepNativeHtmlStage(next) {
