@@ -616,6 +616,9 @@ function handleRemoteCmd(msg) {
     closeUsbVideo();
   } else if (cmd === 'video_status') {
     reportUsbVideoState(true);
+  } else if (cmd === 'pair_done') {
+    closePairModal();
+    setStandbyCurtain(true);
   }
 }
 

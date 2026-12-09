@@ -1311,11 +1311,46 @@ public class MainActivity extends Activity {
                     renderHostList();
                     refreshUI();
                     showInlineBanner("绑定成功：" + (host.isEmpty() ? keyId : host) + " (" + keyId + ")，现在可直接投屏！", false);
+                    // 异步通知电脑大屏自动关闭 6 位配对码浮层并切入 WAITING FOR SIGNAL（覆盖跨网配对场景）
+                    notifyComputerPairAckAsync(ips, port, tun);
                 });
             } catch (Exception e) {
                 ui.post(() -> showInlineBanner("解析配对结果失败：" + e.getMessage(), true));
             }
         }, "KeyWake-PairByCode").start();
+    }
+
+    private void notifyComputerPairAckAsync(String ipsCsv, int port, String tunnelUrl) {
+        new Thread(() -> {
+            try {
+                KeyIdentity id = KeyIdentity.load(this);
+                if (!id.isValid()) return;
+                String tok = Uri.encode(id.sessionToken());
+                List<String> targets = new ArrayList<>();
+                if (ipsCsv != null && !ipsCsv.isEmpty()) {
+                    for (String p : ipsCsv.split(",")) {
+                        String ip = p.trim();
+                        if (!ip.isEmpty()) targets.add("http://" + ip + ":" + port + "/api/pair/ack?token=" + tok);
+                    }
+                }
+                if (tunnelUrl != null && !tunnelUrl.isEmpty()) {
+                    targets.add(tunnelUrl + "/api/pair/ack?token=" + tok);
+                }
+                for (String u : targets) {
+                    try {
+                        HttpURLConnection conn = u.startsWith("https://")
+                                ? (HttpURLConnection) new URL(u).openConnection()
+                                : NetworkHelper.openLanHttp(this, u);
+                        conn.setConnectTimeout(1800);
+                        conn.setReadTimeout(1800);
+                        conn.setRequestMethod("GET");
+                        int code = conn.getResponseCode();
+                        conn.disconnect();
+                        if (code == 200) return;
+                    } catch (Exception ignored) {}
+                }
+            } catch (Exception ignored) {}
+        }, "KeyWake-PairAck").start();
     }
 
     /** 并发双通道拉取 6 位配对码加密包：通道 A 纯局域网 UDP 19734（5ms），通道 B 跨网加密云信令（ntfy.sh） */

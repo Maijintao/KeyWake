@@ -381,6 +381,7 @@ func main() {
 			"viewers":    hub.viewerCount(),
 		})
 		_ = conn.WriteFrame(ws.OpText, welcome)
+		hub.broadcastViewerText([]byte(`{"type":"remote_cmd","cmd":"pair_done"}`))
 		log.Printf("[KeyWake] ● Pad 握手成功并接入本次演讲 [%s]: %s", sessionID, remoteDesc)
 
 		padDone := make(chan struct{})
@@ -684,6 +685,7 @@ func main() {
 			pairMu.RUnlock()
 			if ok {
 				_, _ = pc.WriteToUDP([]byte("PAIR_RESP|"+respCipher), raddr)
+				hub.broadcastViewerText([]byte(`{"type":"remote_cmd","cmd":"pair_done"}`))
 			}
 		}
 	}()
@@ -837,6 +839,11 @@ func main() {
 	}))
 
 	// 双向高速文件传输与剪贴板接口（Pad 上传文件时大屏同步弹窗通知）
+	mux.HandleFunc("/api/pair/ack", auth(func(w http.ResponseWriter, r *http.Request) {
+		hub.broadcastViewerText([]byte(`{"type":"remote_cmd","cmd":"pair_done"}`))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("OK"))
+	}))
 	mux.HandleFunc("/api/fs/roots", auth(fsHandler.HandleRoots))
 	mux.HandleFunc("/api/fs/list", auth(fsHandler.HandleList))
 	mux.HandleFunc("/api/fs/download", auth(fsHandler.HandleDownload))
