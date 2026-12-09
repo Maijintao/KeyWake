@@ -609,6 +609,35 @@ func main() {
 		_, _ = w.Write(web.IndexHTML)
 	})
 
+	// 跨平台零安装 Web/PWA 演讲遥控端（iPhone / iPad / 任意浏览器扫码即用，需携带有效 token）
+	mux.HandleFunc("/remote", auth(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(web.RemoteHTML)
+	}))
+
+	// 仅本机大屏可访问的网页遥控扫码信息接口（返回局域网 IP 列表与当前鉴权 token，供前端本地纯 JS 生成二维码）
+	mux.HandleFunc("/api/remote/info", func(w http.ResponseWriter, r *http.Request) {
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			host = r.RemoteAddr
+		}
+		ip := net.ParseIP(strings.Trim(host, "[]"))
+		if ip == nil || !ip.IsLoopback() {
+			http.Error(w, "loopback only", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ips":        discovery.LocalIPv4List(),
+			"port":       cfg.Port,
+			"token":      cfg.SessionToken(),
+			"host":       hostName,
+			"tunnel_url": getTunnel(),
+		})
+	})
+
 	// 演讲者模式原生 HTML 课件直渲接口（纯内存读写，拔盘零残留，浏览器 120Hz 原生渲染 GSAP 动画零卡顿！）
 	mux.HandleFunc("/api/presenter/html", auth(func(w http.ResponseWriter, r *http.Request) {
 		raw := hub.getPresenterHTML()
@@ -829,6 +858,16 @@ func main() {
 			return
 		}
 		handlePadSession(conn, r.RemoteAddr)
+	}))
+
+	// 跨平台 Web/PWA 遥控端 WebSocket 通道（完全复用 Pad 全双工信令引擎）
+	mux.HandleFunc("/ws/remote", auth(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := ws.Upgrade(w, r)
+		if err != nil {
+			log.Printf("[KeyWake] Web 遥控端握手失败: %v", err)
+			return
+		}
+		handlePadSession(conn, "web-remote://"+r.RemoteAddr)
 	}))
 
 	// 电脑大屏观战页入口：零延迟转发 Pad 推上来的 H.264 硬件流 + 回传遥控状态给 Pad

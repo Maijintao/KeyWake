@@ -1,0 +1,985 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="theme-color" content="#000000" />
+<title>KeyWake Remote</title>
+<style>
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+:root {
+  --bg: #000000;
+  --surface: #0B0B0E;
+  --card: #121216;
+  --border: #222228;
+  --border-hi: #3F3F46;
+  --text: #FAFAFA;
+  --sub: #A1A1AA;
+  --muted: #71717A;
+  --danger-bg: #2A0E10;
+  --danger-bd: #7F1D1D;
+  --danger-tx: #FCA5A5;
+  --warn-bg: #23180A;
+  --warn-bd: #F59E0B;
+  --warn-tx: #FCD34D;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+html, body {
+  margin: 0; padding: 0; width: 100%; height: 100%;
+  background: var(--bg); color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+  overflow: hidden; user-select: none; -webkit-user-select: none;
+}
+#edgeFlash {
+  position: fixed; inset: 0; pointer-events: none; z-index: 90;
+  border: 5px solid #E52521; opacity: 0; transition: opacity 0.2s ease;
+}
+.app {
+  display: flex; flex-direction: column; width: 100%; height: 100%;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+
+/* 顶部剧场状态栏 */
+.topbar {
+  display: flex; align-items: center; gap: 8px;
+  padding: 12px 16px; border-bottom: 1px solid #18181D; flex-shrink: 0;
+}
+.brand {
+  font-size: 14px; font-weight: 700; letter-spacing: 0.22em; color: var(--text);
+  white-space: nowrap;
+}
+.conn-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 4px 10px; border-radius: 999px;
+  background: #0F0F13; border: 1px solid var(--border);
+  font-family: var(--mono); font-size: 11px; color: var(--sub);
+  max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.conn-dot {
+  width: 6px; height: 6px; border-radius: 50%; background: #52525B; flex-shrink: 0;
+}
+.conn-dot.ok { background: #FAFAFA; box-shadow: 0 0 8px rgba(255,255,255,0.65); }
+.spacer { flex: 1; }
+
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  border: 1px solid var(--border); border-radius: 9px;
+  background: var(--card); color: #E4E4E7;
+  font-size: 12.5px; font-weight: 600; padding: 7px 12px;
+  cursor: pointer; white-space: nowrap; transition: all 0.14s ease;
+}
+.btn:active { transform: scale(0.97); }
+.btn.primary { background: var(--text); color: #09090B; border-color: var(--text); }
+.btn.active-red { background: #1E0D0E; color: #FCA5A5; border-color: #E52521; }
+.btn.danger { background: var(--danger-bg); color: var(--danger-tx); border-color: var(--danger-bd); }
+.btn.timer { font-family: var(--mono); font-size: 13px; letter-spacing: 0.06em; min-width: 68px; }
+.btn.timer.warn { background: var(--warn-bg); border-color: var(--warn-bd); color: var(--warn-tx); }
+.btn.timer.over { background: var(--danger-bg); border-color: #E52521; color: var(--danger-tx); }
+
+/* 极简内联提示条 */
+.banner {
+  display: none; margin: 10px 16px 0 16px; padding: 9px 14px;
+  border-radius: 10px; background: #111115; border: 1px solid #3F3F46;
+  font-size: 12px; color: var(--text); flex-shrink: 0;
+}
+.banner.show { display: block; }
+.banner.err { border-color: #E52521; color: #FCA5A5; }
+
+/* 主工作区（横屏双栏 / 竖屏分标签） */
+.main {
+  flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr;
+  gap: 12px; padding: 12px 16px;
+}
+.pane {
+  display: flex; flex-direction: column; min-height: 0;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 14px; padding: 14px; overflow: hidden;
+}
+.pane-head {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  margin-bottom: 10px; flex-shrink: 0;
+}
+.pane-title {
+  font-size: 13px; font-weight: 700; color: var(--text);
+  margin-right: auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
+/* 左侧触控板舞台 */
+.pad-wrap {
+  flex: 1; min-height: 150px; display: flex; align-items: center; justify-content: center;
+  background: #000000; border: 1px solid #1E1E24; border-radius: 11px;
+  position: relative; overflow: hidden; margin-bottom: 10px;
+}
+#touchCanvas {
+  width: 100%; height: 100%; display: block; touch-action: none;
+}
+.pad-hint {
+  position: absolute; inset: 0; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; text-align: center;
+  pointer-events: none; padding: 16px; color: #52525B; font-size: 12.5px; line-height: 1.7;
+}
+.pad-hint strong {
+  color: #A1A1AA; font-family: var(--mono); font-size: 11px; letter-spacing: 0.2em; margin-bottom: 6px;
+}
+.nav-row {
+  display: grid; grid-template-columns: 1fr 1.35fr; gap: 10px; flex-shrink: 0;
+}
+.nav-btn {
+  padding: 15px 12px; border-radius: 11px; font-size: 15px; font-weight: 700;
+  letter-spacing: 0.06em;
+}
+
+/* 右侧讲稿区 */
+.script-box {
+  flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch;
+  background: #050507; border: 1px solid #1C1C22; border-radius: 11px;
+  padding: 16px; font-size: 20px; line-height: 1.72; color: #F4F4F5;
+  white-space: pre-wrap; word-break: break-word;
+  user-select: text; -webkit-user-select: text;
+}
+.script-box.empty { color: #63636B; font-size: 14px; }
+
+/* 底部全局操作栏 */
+.footbar {
+  display: flex; align-items: center; gap: 8px; padding: 8px 16px 12px 16px;
+  border-top: 1px solid #18181D; flex-shrink: 0; overflow-x: auto;
+}
+.mobile-tabs {
+  display: none; grid-template-columns: repeat(3, 1fr); gap: 8px;
+  padding: 8px 16px 10px 16px; border-top: 1px solid #18181D; flex-shrink: 0;
+}
+
+/* 剧场级纯黑自绘弹窗（零系统 alert/confirm） */
+.modal-mask {
+  position: fixed; inset: 0; z-index: 60; display: none;
+  align-items: center; justify-content: center; padding: 20px;
+  background: rgba(0, 0, 0, 0.8); backdrop-filter: blur(12px);
+}
+.modal-mask.open { display: flex; }
+.modal-card {
+  width: 100%; max-width: 520px; max-height: 86vh; overflow-y: auto;
+  background: #0A0A0D; border: 1px solid #27272E; border-radius: 18px;
+  padding: 22px 20px 20px 20px; display: flex; flex-direction: column;
+}
+.m-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+.m-kicker { font-family: var(--mono); font-size: 10.5px; letter-spacing: 0.2em; color: var(--muted); }
+.m-title { font-size: 18px; font-weight: 700; color: var(--text); margin-top: 3px; }
+.m-sub { font-size: 12px; color: #8E8E93; line-height: 1.6; margin-bottom: 14px; }
+.m-textarea {
+  width: 100%; min-height: 180px; max-height: 36vh; resize: vertical;
+  background: #040406; border: 1px solid #34343D; border-radius: 12px;
+  color: var(--text); font-size: 14px; line-height: 1.6; padding: 12px;
+  outline: none; font-family: inherit;
+}
+.m-actions { display: flex; gap: 10px; margin-top: 16px; }
+.m-actions .btn { flex: 1; padding: 11px 12px; font-size: 13.5px; }
+
+/* 视频遥控列表与进度条 */
+.v-list { max-height: 210px; overflow-y: auto; margin-bottom: 12px; display: flex; flex-direction: column; gap: 8px; }
+.v-item {
+  display: flex; align-items: center; gap: 10px; padding: 11px 13px;
+  border-radius: 11px; background: #111115; border: 1px solid #222228; cursor: pointer;
+}
+.v-item.active { background: #18181D; border-color: #FAFAFA; }
+.v-name { font-size: 13px; font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.v-meta { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 2px; }
+.v-badge {
+  font-size: 11px; font-weight: 700; padding: 4px 9px; border-radius: 7px;
+  background: #1A1A20; color: #D4D4D8; border: 1px solid #32323A; flex-shrink: 0;
+}
+.v-item.active .v-badge { background: #FAFAFA; color: #09090B; border-color: #FAFAFA; }
+.v-ctrl {
+  background: #111115; border: 1px solid #24242B; border-radius: 14px; padding: 14px;
+}
+.v-ctrl.idle { opacity: 0.48; }
+.v-now { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 13px; font-weight: 600; }
+.v-time { font-family: var(--mono); font-size: 12px; color: var(--sub); flex-shrink: 0; }
+.v-range {
+  width: 100%; margin: 12px 0; accent-color: #FAFAFA; cursor: pointer;
+}
+.v-grid { display: grid; grid-template-columns: 1fr 1.8fr 1fr; gap: 8px; }
+.v-subgrid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 8px; }
+
+.preset-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 14px; }
+.preset-grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 16px; }
+.m-label { font-size: 12px; color: var(--sub); margin-bottom: 8px; }
+
+/* 手机竖屏响应式 */
+@media (max-width: 819px) {
+  .main { display: block; padding: 10px 12px; }
+  .pane { height: 100%; display: none; }
+  .pane.m-show { display: flex; }
+  .footbar { display: none; }
+  .mobile-tabs { display: grid; }
+  .brand { font-size: 12.5px; letter-spacing: 0.16em; }
+  .conn-pill { max-width: 110px; }
+}
+</style>
+</head>
+<body>
+<div id="edgeFlash"></div>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">KEYWAKE</div>
+    <div class="conn-pill"><span class="conn-dot" id="connDot"></span><span id="connText">连接中</span></div>
+    <div class="spacer"></div>
+    <button class="btn" id="standbyBtn" onclick="toggleStandby()">隐私黑屏</button>
+    <button class="btn" onclick="openVideoModal()">U 盘视频</button>
+    <button class="btn timer" id="timerBtn" onclick="toggleTimer()" oncontextmenu="event.preventDefault();openTimerModal()">00:00</button>
+  </header>
+
+  <div class="banner" id="banner"></div>
+
+  <main class="main">
+    <!-- 左栏：演讲舞台触控与翻页 -->
+    <section class="pane m-show" id="paneStage">
+      <div class="pane-head">
+        <button class="btn primary" onclick="pickHtmlFile()">推送 HTML</button>
+        <button class="btn" id="laserBtn" onclick="toggleTool('laser')">激光笔</button>
+        <button class="btn" id="drawBtn" onclick="toggleTool('draw')">红笔</button>
+        <button class="btn" onclick="clearDraw()">清屏</button>
+        <button class="btn" onclick="openTimerModal()">计时设置</button>
+      </div>
+      <div class="pad-wrap">
+        <canvas id="touchCanvas"></canvas>
+        <div class="pad-hint" id="padHint">
+          <strong>STAGE TOUCHPAD · 16:9</strong>
+          <div>点击「推送 HTML」可在电脑大屏 120Hz 原生渲染课件<br/>开启「激光笔」或「红笔」后直接在此区域滑动同步到大屏</div>
+        </div>
+      </div>
+      <div class="nav-row">
+        <button class="btn nav-btn" onclick="stepSlide(-1)">上一页</button>
+        <button class="btn primary nav-btn" onclick="stepSlide(1)">下一页</button>
+      </div>
+    </section>
+
+    <!-- 右栏：大字号演讲稿提词器 -->
+    <section class="pane" id="paneScript">
+      <div class="pane-head">
+        <div class="pane-title" id="scriptTitle">第 1 页演讲稿</div>
+        <button class="btn" id="modeBtn" onclick="toggleScriptMode()">逐页</button>
+        <button class="btn" onclick="openImportModal()">导入/编辑</button>
+        <button class="btn" onclick="adjFont(-2)">A-</button>
+        <button class="btn" onclick="adjFont(2)">A+</button>
+      </div>
+      <div class="script-box empty" id="scriptBox">暂无演讲稿，点击「导入/编辑」粘贴全文即可（支持通篇提词或逐页同步）。</div>
+    </section>
+  </main>
+
+  <footer class="footbar">
+    <button class="btn" onclick="pickUploadFile()">甩文件到电脑</button>
+    <button class="btn" onclick="sendCmd('fullscreen')">电脑全屏</button>
+    <button class="btn" onclick="closeHtmlDeck()">关闭 HTML</button>
+    <div class="spacer"></div>
+    <button class="btn danger" onclick="openShutdownModal()">结束并关闭电脑端</button>
+  </footer>
+
+  <nav class="mobile-tabs">
+    <button class="btn primary" id="tabStage" onclick="switchMobileTab('stage')">舞台</button>
+    <button class="btn" id="tabScript" onclick="switchMobileTab('script')">讲稿</button>
+    <button class="btn" id="tabTools" onclick="openToolsModal()">更多工具</button>
+  </nav>
+</div>
+
+<!-- 隐藏文件选择器 -->
+<input type="file" id="htmlFileInput" accept=".html,.htm,text/html" style="display:none" />
+<input type="file" id="uploadFileInput" style="display:none" />
+
+<!-- 弹窗 1：导入 / 编辑演讲稿 -->
+<div class="modal-mask" id="importModal" onclick="if(event.target===this)closeModal('importModal')">
+  <div class="modal-card">
+    <div class="m-head">
+      <div>
+        <div class="m-kicker">SPEAKER SCRIPT</div>
+        <div class="m-title">导入或编辑演讲稿</div>
+      </div>
+      <div class="spacer"></div>
+      <button class="btn" onclick="closeModal('importModal')">关闭</button>
+    </div>
+    <div class="m-sub">直接粘贴备忘录 / 微信里的整篇演讲稿即可，自动保存在当前设备浏览器中。</div>
+    <textarea class="m-textarea" id="scriptTextarea" placeholder="在此粘贴演讲稿内容..."></textarea>
+    <div class="m-actions">
+      <button class="btn" onclick="saveScriptFromModal(false)">按段落分配各页</button>
+      <button class="btn primary" onclick="saveScriptFromModal(true)">作为通篇提词保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- 弹窗 2：U 盘演示视频原生直播遥控 -->
+<div class="modal-mask" id="videoModal" onclick="if(event.target===this)closeModal('videoModal')">
+  <div class="modal-card">
+    <div class="m-head">
+      <div>
+        <div class="m-kicker">USB VIDEO STAGE</div>
+        <div class="m-title">U 盘演示视频</div>
+      </div>
+      <div class="spacer"></div>
+      <button class="btn" onclick="requestVideoList()">刷新</button>
+      <button class="btn" onclick="closeModal('videoModal')">关闭</button>
+    </div>
+    <div class="m-sub">电脑本地原生硬解 4K 60FPS 有声直出 · 将视频放入 U 盘 videos/ 文件夹即可</div>
+    <div class="v-list" id="videoList"></div>
+    <div class="v-ctrl idle" id="videoCtrl">
+      <div class="v-now">
+        <span id="vNowName" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">点击上方视频开播</span>
+        <span class="v-time" id="vTime">00:00 / 00:00</span>
+      </div>
+      <input type="range" class="v-range" id="vRange" min="0" max="1000" value="0" />
+      <div class="v-grid">
+        <button class="btn" onclick="sendCmd('video_seek_rel',{delta:-5})">- 5s</button>
+        <button class="btn primary" id="vPlayBtn" onclick="sendCmd('video_toggle')">播放 / 暂停</button>
+        <button class="btn" onclick="sendCmd('video_seek_rel',{delta:5})">+ 5s</button>
+      </div>
+      <div class="v-subgrid">
+        <button class="btn" id="vMuteBtn" onclick="sendCmd('video_mute')">声音 · 开</button>
+        <button class="btn" id="vRateBtn" onclick="cycleVideoRate()">倍速 · 1x</button>
+        <button class="btn danger" onclick="sendCmd('video_close')">关闭视频</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 弹窗 3：答辩倒计时设置 -->
+<div class="modal-mask" id="timerModal" onclick="if(event.target===this)closeModal('timerModal')">
+  <div class="modal-card" style="max-width:440px">
+    <div class="m-head">
+      <div>
+        <div class="m-kicker">DEFENSE TIMER</div>
+        <div class="m-title">答辩倒计时与节奏提醒</div>
+      </div>
+      <div class="spacer"></div>
+      <button class="btn" onclick="closeModal('timerModal')">关闭</button>
+    </div>
+    <div class="m-sub">短按右上角 xx:xx 启停；到预警阈值与归零时，屏幕边缘轻闪并轻微震动提醒。</div>
+    <div class="m-label">答辩总时长</div>
+    <div class="preset-grid" id="totalPresets"></div>
+    <div class="m-label">预警提醒阈值</div>
+    <div class="preset-grid4" id="warnPresets"></div>
+    <div class="m-actions">
+      <button class="btn" onclick="resetTimer();closeModal('timerModal');showBanner('计时器已重置')">重置计时</button>
+      <button class="btn primary" onclick="saveTimerConfig()">保存设置</button>
+    </div>
+  </div>
+</div>
+
+<!-- 弹窗 4：手机端更多工具 -->
+<div class="modal-mask" id="toolsModal" onclick="if(event.target===this)closeModal('toolsModal')">
+  <div class="modal-card" style="max-width:400px">
+    <div class="m-head">
+      <div>
+        <div class="m-kicker">STAGE TOOLS</div>
+        <div class="m-title">大屏控制与文件</div>
+      </div>
+      <div class="spacer"></div>
+      <button class="btn" onclick="closeModal('toolsModal')">关闭</button>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:10px;margin-top:6px;">
+      <button class="btn" style="padding:12px" onclick="closeModal('toolsModal');pickUploadFile()">甩文件到电脑桌面并打开</button>
+      <button class="btn" style="padding:12px" onclick="closeModal('toolsModal');sendCmd('fullscreen');showBanner('已切换电脑全屏')">切换电脑全屏</button>
+      <button class="btn" style="padding:12px" onclick="closeModal('toolsModal');closeHtmlDeck()">关闭当前 HTML 课件</button>
+      <button class="btn danger" style="padding:12px" onclick="closeModal('toolsModal');openShutdownModal()">结束并关闭电脑端</button>
+    </div>
+  </div>
+</div>
+
+<!-- 弹窗 5：结束并关闭电脑端确认 -->
+<div class="modal-mask" id="shutdownModal" onclick="if(event.target===this)closeModal('shutdownModal')">
+  <div class="modal-card" style="max-width:400px">
+    <div class="m-kicker">SHUTDOWN STAGE</div>
+    <div class="m-title" style="margin:6px 0 8px 0">结束演讲并关闭电脑端？</div>
+    <div class="m-sub">确认后将自动关闭讲台电脑大屏受控窗口并安全退出电脑端进程，拔盘零残留。</div>
+    <div class="m-actions">
+      <button class="btn" onclick="closeModal('shutdownModal')">取消</button>
+      <button class="btn danger" onclick="confirmShutdown()">确认关闭</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const TOKEN = new URLSearchParams(location.search).get('token') || '';
+let ws = null;
+let connected = false;
+let standbyOn = false;
+let toolMode = 'none'; // 'none' | 'laser' | 'draw'
+let currentPage = 0;
+let htmlDeckActive = false;
+
+// 讲稿状态（持久化到 localStorage）
+let pages = [];
+let fullScript = '';
+let fullMode = false;
+let fontSize = 20;
+try {
+  const saved = JSON.parse(localStorage.getItem('kw_remote_script_v1') || 'null');
+  if (saved) {
+    pages = Array.isArray(saved.pages) ? saved.pages : [];
+    fullScript = saved.fullScript || '';
+    fullMode = !!saved.fullMode;
+    fontSize = saved.fontSize || 20;
+  }
+} catch (_) {}
+
+function persistScript() {
+  try {
+    localStorage.setItem('kw_remote_script_v1', JSON.stringify({ pages, fullScript, fullMode, fontSize }));
+  } catch (_) {}
+}
+
+let bannerTimer = null;
+function showBanner(msg, isErr) {
+  const el = document.getElementById('banner');
+  el.textContent = msg;
+  el.className = 'banner show' + (isErr ? ' err' : '');
+  clearTimeout(bannerTimer);
+  bannerTimer = setTimeout(() => el.classList.remove('show'), 3000);
+}
+
+function openModal(id) { document.getElementById(id).classList.add('open'); }
+function closeModal(id) { document.getElementById(id).classList.remove('open'); }
+
+// ---- WebSocket 连接与自动重连 ----
+function connectWS() {
+  const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  const url = proto + location.host + '/ws/remote?token=' + encodeURIComponent(TOKEN);
+  ws = new WebSocket(url);
+  ws.onopen = () => {
+    connected = true;
+    document.getElementById('connDot').classList.add('ok');
+    document.getElementById('connText').textContent = '已连接';
+    ws.send(JSON.stringify({ type: 'hello' }));
+  };
+  ws.onmessage = (ev) => {
+    if (typeof ev.data !== 'string') return;
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === 'welcome' && msg.host) {
+        document.getElementById('connText').textContent = msg.host;
+      } else if (msg.type === 'usb_video_list') {
+        renderVideoList(msg.videos || []);
+      } else if (msg.type === 'usb_video_state') {
+        updateVideoState(msg);
+      }
+    } catch (_) {}
+  };
+  ws.onclose = () => {
+    connected = false;
+    document.getElementById('connDot').classList.remove('ok');
+    document.getElementById('connText').textContent = '重连中';
+    setTimeout(connectWS, 1500);
+  };
+  ws.onerror = () => { try { ws.close(); } catch (_) {} };
+}
+
+function sendWS(obj) {
+  if (!ws || ws.readyState !== 1) {
+    showBanner('尚未连接到讲台电脑，请稍候重连', true);
+    return false;
+  }
+  ws.send(JSON.stringify(obj));
+  return true;
+}
+
+function sendCmd(cmd, extras) {
+  const payload = Object.assign({}, extras || {}, { type: 'remote_cmd', cmd });
+  return sendWS(payload);
+}
+
+// ---- 隐私黑屏 ----
+function toggleStandby() {
+  standbyOn = !standbyOn;
+  sendCmd('standby', { active: standbyOn });
+  const btn = document.getElementById('standbyBtn');
+  btn.textContent = standbyOn ? '恢复画面' : '隐私黑屏';
+  btn.className = standbyOn ? 'btn primary' : 'btn';
+  showBanner(standbyOn ? '大屏已切入 WAIT A MOMENT 隐私黑屏' : '已解除大屏隐私黑屏');
+}
+
+// ---- HTML 120Hz 原生课件直推 ----
+function pickHtmlFile() { document.getElementById('htmlFileInput').click(); }
+document.getElementById('htmlFileInput').addEventListener('change', async (e) => {
+  const file = e.target.files && e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  try {
+    const html = await file.text();
+    if (!sendWS({ type: 'presenter_html_push', html })) return;
+    htmlDeckActive = true;
+    currentPage = 0;
+    standbyOn = false;
+    document.getElementById('standbyBtn').textContent = '隐私黑屏';
+    document.getElementById('standbyBtn').className = 'btn';
+    // 自动解析 HTML 内嵌的 KeyWake 讲稿与倒计时
+    const mStart = html.indexOf('<!-- KEYWAKE_NOTES_START -->');
+    const mEnd = mStart >= 0 ? html.indexOf('<!-- KEYWAKE_NOTES_END -->', mStart) : -1;
+    if (mStart >= 0 && mEnd > mStart) {
+      const blk = html.slice(mStart, mEnd);
+      const j0 = blk.indexOf('{'), j1 = blk.lastIndexOf('}');
+      if (j0 >= 0 && j1 > j0) {
+        try {
+          const obj = JSON.parse(blk.slice(j0, j1 + 1).replace(/<\\\//g, '</').replace(/--\\>/g, '-->'));
+          if (Array.isArray(obj.pages)) pages = obj.pages;
+          if (typeof obj.fullScript === 'string') fullScript = obj.fullScript;
+          fullMode = !!obj.fullMode;
+          if (typeof obj.timerTotalSec === 'number') timerTotalSec = obj.timerTotalSec;
+          if (typeof obj.timerWarnSec === 'number') timerWarnSec = obj.timerWarnSec;
+          persistScript();
+          persistTimer();
+          resetTimer();
+          renderScript();
+        } catch (_) {}
+      }
+    }
+    clearDraw();
+    showBanner('已推送 HTML 到电脑大屏 120Hz 原生渲染：' + file.name);
+  } catch (err) {
+    showBanner('读取 HTML 失败：' + err.message, true);
+  }
+});
+
+function closeHtmlDeck() {
+  htmlDeckActive = false;
+  sendCmd('html_close');
+  clearDraw();
+  showBanner('已关闭大屏 HTML 课件');
+}
+
+function stepSlide(dir) {
+  clearDraw();
+  currentPage = Math.max(0, currentPage + dir);
+  sendCmd('html_step', { dir });
+  renderScript();
+}
+
+// ---- 触控板：激光笔 & 红色手写笔 ----
+const touchCanvas = document.getElementById('touchCanvas');
+const tCtx = touchCanvas.getContext('2d');
+let localStrokes = [];
+let laserPt = null;
+let pointerActive = false;
+let lastSendAt = 0;
+
+function resizeTouchCanvas() {
+  const rect = touchCanvas.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+  const dpr = window.devicePixelRatio || 1;
+  touchCanvas.width = Math.round(rect.width * dpr);
+  touchCanvas.height = Math.round(rect.height * dpr);
+  tCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  redrawTouchCanvas();
+}
+window.addEventListener('resize', resizeTouchCanvas);
+
+function redrawTouchCanvas() {
+  const rect = touchCanvas.getBoundingClientRect();
+  const w = rect.width, h = rect.height;
+  tCtx.clearRect(0, 0, w, h);
+  if (localStrokes.length > 0) {
+    tCtx.strokeStyle = '#FF2B24';
+    tCtx.lineWidth = 3.5;
+    tCtx.lineCap = 'round';
+    tCtx.lineJoin = 'round';
+    for (const s of localStrokes) {
+      if (!s.length) continue;
+      tCtx.beginPath();
+      tCtx.moveTo(s[0][0] * w, s[0][1] * h);
+      for (let i = 1; i < s.length; i++) tCtx.lineTo(s[i][0] * w, s[i][1] * h);
+      tCtx.stroke();
+    }
+  }
+  if (laserPt) {
+    const cx = laserPt[0] * w, cy = laserPt[1] * h;
+    tCtx.beginPath();
+    tCtx.fillStyle = 'rgba(255,43,36,0.32)';
+    tCtx.arc(cx, cy, 16, 0, Math.PI * 2);
+    tCtx.fill();
+    tCtx.beginPath();
+    tCtx.fillStyle = '#FF2B24';
+    tCtx.arc(cx, cy, 7, 0, Math.PI * 2);
+    tCtx.fill();
+  }
+}
+
+function toggleTool(mode) {
+  toolMode = (toolMode === mode) ? 'none' : mode;
+  document.getElementById('laserBtn').className = toolMode === 'laser' ? 'btn active-red' : 'btn';
+  document.getElementById('drawBtn').className = toolMode === 'draw' ? 'btn active-red' : 'btn';
+  document.getElementById('padHint').style.opacity = toolMode === 'none' ? '1' : '0.28';
+  if (toolMode !== 'laser') {
+    laserPt = null;
+    sendCmd('laser', { x: -1, y: -1 });
+    redrawTouchCanvas();
+  }
+}
+
+function clearDraw() {
+  localStrokes = [];
+  redrawTouchCanvas();
+  sendCmd('draw', { phase: 'clear', x: 0, y: 0 });
+}
+
+function normFromEv(ev) {
+  const rect = touchCanvas.getBoundingClientRect();
+  const x = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+  const y = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+  return [x, y];
+}
+
+touchCanvas.addEventListener('pointerdown', (ev) => {
+  if (toolMode === 'none') return;
+  ev.preventDefault();
+  touchCanvas.setPointerCapture(ev.pointerId);
+  pointerActive = true;
+  const [nx, ny] = normFromEv(ev);
+  if (toolMode === 'laser') {
+    laserPt = [nx, ny];
+    redrawTouchCanvas();
+    sendCmd('laser', { x: nx, y: ny });
+  } else if (toolMode === 'draw') {
+    localStrokes.push([[nx, ny]]);
+    redrawTouchCanvas();
+    sendCmd('draw', { phase: 'start', x: nx, y: ny });
+  }
+  lastSendAt = performance.now();
+});
+
+touchCanvas.addEventListener('pointermove', (ev) => {
+  if (!pointerActive || toolMode === 'none') return;
+  ev.preventDefault();
+  const [nx, ny] = normFromEv(ev);
+  const now = performance.now();
+  if (toolMode === 'laser') {
+    laserPt = [nx, ny];
+    redrawTouchCanvas();
+    if (now - lastSendAt >= 16) {
+      lastSendAt = now;
+      sendCmd('laser', { x: nx, y: ny });
+    }
+  } else if (toolMode === 'draw') {
+    if (localStrokes.length) localStrokes[localStrokes.length - 1].push([nx, ny]);
+    redrawTouchCanvas();
+    if (now - lastSendAt >= 14) {
+      lastSendAt = now;
+      sendCmd('draw', { phase: 'move', x: nx, y: ny });
+    }
+  }
+});
+
+function endPointer() {
+  if (!pointerActive) return;
+  pointerActive = false;
+  if (toolMode === 'laser') {
+    laserPt = null;
+    redrawTouchCanvas();
+    sendCmd('laser', { x: -1, y: -1 });
+  } else if (toolMode === 'draw') {
+    sendCmd('draw', { phase: 'end', x: 0, y: 0 });
+  }
+}
+touchCanvas.addEventListener('pointerup', endPointer);
+touchCanvas.addEventListener('pointercancel', endPointer);
+
+// ---- 演讲稿提词器 ----
+function renderScript() {
+  const titleEl = document.getElementById('scriptTitle');
+  const boxEl = document.getElementById('scriptBox');
+  const modeBtn = document.getElementById('modeBtn');
+  modeBtn.textContent = fullMode ? '通篇' : '逐页';
+  modeBtn.className = fullMode ? 'btn primary' : 'btn';
+  boxEl.style.fontSize = fontSize + 'px';
+
+  if (fullMode) {
+    titleEl.textContent = '通篇提词稿';
+    const text = fullScript.trim() || pages.filter(Boolean).join('\n\n');
+    boxEl.textContent = text || '暂无通篇提词稿，点「导入/编辑」直接粘贴整篇演讲稿。';
+    boxEl.className = text ? 'script-box' : 'script-box empty';
+    return;
+  }
+  const total = Math.max(pages.length, currentPage + 1);
+  titleEl.textContent = '第 ' + (currentPage + 1) + ' / ' + total + ' 页讲稿';
+  const body = (currentPage >= 0 && currentPage < pages.length) ? (pages[currentPage] || '') : '';
+  boxEl.textContent = body.trim() || '本页暂无演讲稿，点击「导入/编辑」补充或切换「通篇」模式。';
+  boxEl.className = body.trim() ? 'script-box' : 'script-box empty';
+  boxEl.scrollTop = 0;
+}
+
+function toggleScriptMode() {
+  fullMode = !fullMode;
+  persistScript();
+  renderScript();
+}
+
+function adjFont(d) {
+  fontSize = Math.max(14, Math.min(34, fontSize + d));
+  persistScript();
+  renderScript();
+}
+
+function openImportModal() {
+  const ta = document.getElementById('scriptTextarea');
+  ta.value = fullScript.trim() || pages.filter(Boolean).join('\n\n');
+  openModal('importModal');
+}
+
+function saveScriptFromModal(asFull) {
+  const raw = document.getElementById('scriptTextarea').value.trim();
+  if (!raw) { showBanner('请先输入或粘贴演讲稿', true); return; }
+  fullScript = raw;
+  fullMode = !!asFull;
+  if (!asFull) {
+    const norm = raw.replace(/\r\n/g, '\n');
+    let parts = norm.split(/^\s*(?:---+|=+)\s*$/m);
+    if (parts.length <= 1) parts = norm.split(/\n\s*\n+/);
+    pages = parts.map(s => s.trim()).filter(Boolean);
+  }
+  persistScript();
+  renderScript();
+  closeModal('importModal');
+  showBanner(asFull ? '已保存为通篇提词稿' : ('已按段落分配到 ' + pages.length + ' 页'));
+}
+
+// ---- U 盘演示视频原生直出遥控 ----
+let videoItems = [];
+let videoState = { active: false, name: '', playing: false, currentTime: 0, duration: 0, muted: false, rate: 1.0 };
+let seekingVideo = false;
+const RATES = [1.0, 1.25, 1.5, 2.0];
+
+function openVideoModal() {
+  openModal('videoModal');
+  requestVideoList();
+  sendCmd('video_status');
+}
+
+function requestVideoList() {
+  document.getElementById('videoList').innerHTML = '<div class="m-sub" style="text-align:center;padding:24px 0">正在扫描 U 盘 videos/ 目录...</div>';
+  sendWS({ type: 'usb_video_list' });
+}
+
+function fmtSize(b) {
+  return b < 1048576 ? ((b / 1024).toFixed(1) + ' KB') : ((b / 1048576).toFixed(1) + ' MB');
+}
+function fmtTime(sec) {
+  if (!isFinite(sec) || sec < 0) sec = 0;
+  const t = Math.floor(sec), m = Math.floor(t / 60), s = t % 60;
+  return String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
+}
+
+function renderVideoList(list) {
+  videoItems = list || [];
+  const box = document.getElementById('videoList');
+  box.innerHTML = '';
+  if (!videoItems.length) {
+    box.innerHTML = '<div class="m-sub" style="text-align:center;padding:24px 0">U 盘 videos/ 文件夹暂无视频<br/>放入 .mp4 / .mov / .webm 后点「刷新」</div>';
+    return;
+  }
+  for (const it of videoItems) {
+    const cur = videoState.active && videoState.name === it.name;
+    const row = document.createElement('div');
+    row.className = 'v-item' + (cur ? ' active' : '');
+    row.innerHTML = '<div style="flex:1;min-width:0"><div class="v-name"></div><div class="v-meta"></div></div><div class="v-badge"></div>';
+    row.querySelector('.v-name').textContent = it.name;
+    row.querySelector('.v-meta').textContent = fmtSize(it.size || 0);
+    row.querySelector('.v-badge').textContent = cur ? (videoState.playing ? '播放中' : '已暂停') : '播放';
+    row.onclick = () => sendCmd('video_open', { name: it.name });
+    box.appendChild(row);
+  }
+}
+
+function updateVideoState(st) {
+  const changed = (st.active !== videoState.active) || (st.name !== videoState.name) || (st.playing !== videoState.playing);
+  videoState = Object.assign(videoState, st);
+  const ctrl = document.getElementById('videoCtrl');
+  ctrl.className = videoState.active ? 'v-ctrl' : 'v-ctrl idle';
+  document.getElementById('vNowName').textContent = videoState.active ? (videoState.name || '播放中') : '点击上方视频开播';
+  document.getElementById('vPlayBtn').textContent = videoState.active ? (videoState.playing ? '暂停' : '继续播放') : '播放 / 暂停';
+  document.getElementById('vMuteBtn').textContent = videoState.muted ? '声音 · 静音' : '声音 · 开';
+  document.getElementById('vRateBtn').textContent = '倍速 · ' + (videoState.rate || 1) + 'x';
+  if (!seekingVideo) {
+    document.getElementById('vTime').textContent = fmtTime(videoState.currentTime) + ' / ' + fmtTime(videoState.duration);
+    document.getElementById('vRange').value = videoState.duration > 0 ? Math.round((videoState.currentTime / videoState.duration) * 1000) : 0;
+  }
+  if (changed && videoItems.length) renderVideoList(videoItems);
+}
+
+const vRange = document.getElementById('vRange');
+vRange.addEventListener('input', () => {
+  seekingVideo = true;
+  if (videoState.duration > 0) {
+    const t = videoState.duration * (Number(vRange.value) / 1000);
+    document.getElementById('vTime').textContent = fmtTime(t) + ' / ' + fmtTime(videoState.duration);
+  }
+});
+vRange.addEventListener('change', () => {
+  seekingVideo = false;
+  if (videoState.duration > 0) {
+    sendCmd('video_seek', { time: videoState.duration * (Number(vRange.value) / 1000) });
+  }
+});
+
+function cycleVideoRate() {
+  const cur = videoState.rate || 1.0;
+  const idx = RATES.findIndex(r => Math.abs(r - cur) < 0.05);
+  const next = RATES[(idx + 1) % RATES.length];
+  sendCmd('video_rate', { rate: next });
+}
+
+// ---- 极简答辩倒计时 + 震动 & 边缘红闪 ----
+let timerTotalSec = 0, timerWarnSec = 60;
+let timerRunning = false, timerBaseMs = 0, timerElapsedMs = 0;
+let warnFired = false, overFired = false, timerIv = null;
+let pickedTotal = 0, pickedWarn = 60;
+
+try {
+  const ts = JSON.parse(localStorage.getItem('kw_remote_timer_v1') || 'null');
+  if (ts) { timerTotalSec = ts.total || 0; timerWarnSec = ts.warn ?? 60; }
+} catch (_) {}
+function persistTimer() {
+  try { localStorage.setItem('kw_remote_timer_v1', JSON.stringify({ total: timerTotalSec, warn: timerWarnSec })); } catch (_) {}
+}
+
+function toggleTimer() {
+  if (timerRunning) {
+    timerElapsedMs += Date.now() - timerBaseMs;
+    timerRunning = false;
+    clearInterval(timerIv);
+  } else {
+    timerBaseMs = Date.now();
+    timerRunning = true;
+    timerIv = setInterval(updateTimerUI, 250);
+  }
+  updateTimerUI();
+}
+
+function resetTimer() {
+  timerRunning = false;
+  timerElapsedMs = 0;
+  warnFired = false;
+  overFired = false;
+  clearInterval(timerIv);
+  updateTimerUI();
+}
+
+function flashEdge(color, pulses) {
+  const el = document.getElementById('edgeFlash');
+  el.style.borderColor = color;
+  let left = pulses;
+  const step = () => {
+    if (left <= 0) { el.style.opacity = '0'; return; }
+    left--;
+    el.style.opacity = '0.9';
+    setTimeout(() => { el.style.opacity = '0'; setTimeout(step, 240); }, 180);
+  };
+  step();
+}
+
+function updateTimerUI() {
+  const btn = document.getElementById('timerBtn');
+  const elapsed = Math.floor((timerElapsedMs + (timerRunning ? (Date.now() - timerBaseMs) : 0)) / 1000);
+  if (timerTotalSec <= 0) {
+    btn.textContent = fmtTime(elapsed);
+    btn.className = 'btn timer' + (timerRunning ? ' primary' : '');
+    return;
+  }
+  const rem = timerTotalSec - elapsed;
+  if (rem > 0) {
+    btn.textContent = fmtTime(rem);
+    const inWarn = timerWarnSec > 0 && rem <= timerWarnSec;
+    if (inWarn && timerRunning && !warnFired) {
+      warnFired = true;
+      if (navigator.vibrate) navigator.vibrate([100, 100, 100]);
+      flashEdge('#F59E0B', 2);
+    }
+    btn.className = 'btn timer' + (inWarn ? ' warn' : (timerRunning ? ' primary' : ''));
+  } else {
+    const over = -rem;
+    btn.textContent = over === 0 ? '00:00' : ('+' + fmtTime(over));
+    if (timerRunning && !overFired) {
+      overFired = true;
+      if (navigator.vibrate) navigator.vibrate([140, 100, 140, 100, 220]);
+      flashEdge('#E52521', 3);
+    }
+    btn.className = 'btn timer over';
+  }
+}
+
+const TOTAL_OPTS = [[0,'正计时'],[180,'3 分钟'],[300,'5 分钟'],[480,'8 分钟'],[600,'10 分钟'],[900,'15 分钟']];
+const WARN_OPTS = [[30,'剩 30 秒'],[60,'剩 1 分钟'],[120,'剩 2 分钟'],[0,'不预警']];
+function openTimerModal() {
+  pickedTotal = timerTotalSec;
+  pickedWarn = timerWarnSec;
+  renderTimerPresets();
+  openModal('timerModal');
+}
+function renderTimerPresets() {
+  const tp = document.getElementById('totalPresets');
+  const wp = document.getElementById('warnPresets');
+  tp.innerHTML = ''; wp.innerHTML = '';
+  for (const [sec, label] of TOTAL_OPTS) {
+    const b = document.createElement('button');
+    b.className = 'btn' + (pickedTotal === sec ? ' primary' : '');
+    b.textContent = label;
+    b.onclick = () => { pickedTotal = sec; renderTimerPresets(); };
+    tp.appendChild(b);
+  }
+  wp.style.opacity = pickedTotal > 0 ? '1' : '0.35';
+  for (const [sec, label] of WARN_OPTS) {
+    const b = document.createElement('button');
+    b.className = 'btn' + (pickedWarn === sec ? ' primary' : '');
+    b.textContent = label;
+    b.onclick = () => { pickedWarn = sec; renderTimerPresets(); };
+    wp.appendChild(b);
+  }
+}
+function saveTimerConfig() {
+  timerTotalSec = pickedTotal;
+  timerWarnSec = pickedWarn;
+  persistTimer();
+  resetTimer();
+  closeModal('timerModal');
+  showBanner(timerTotalSec <= 0 ? '已切换为正计时' : ('已设答辩倒计时 ' + Math.round(timerTotalSec / 60) + ' 分钟'));
+}
+
+// ---- 甩文件到讲台电脑桌面并自动打开 ----
+function pickUploadFile() { document.getElementById('uploadFileInput').click(); }
+document.getElementById('uploadFileInput').addEventListener('change', async (e) => {
+  const file = e.target.files && e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  showBanner('正在推送 ' + file.name + ' 到讲台电脑...');
+  try {
+    const res = await fetch('/api/fs/upload?open=1&filename=' + encodeURIComponent(file.name) + '&token=' + encodeURIComponent(TOKEN), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream', 'X-KeyWake-Token': TOKEN },
+      body: file
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    showBanner('已传到电脑桌面并自动打开：' + file.name);
+  } catch (err) {
+    showBanner('文件传输失败：' + err.message, true);
+  }
+});
+
+// ---- 手机端标签切换与收摊确认 ----
+function switchMobileTab(tab) {
+  document.getElementById('paneStage').classList.toggle('m-show', tab === 'stage');
+  document.getElementById('paneScript').classList.toggle('m-show', tab === 'script');
+  document.getElementById('tabStage').className = tab === 'stage' ? 'btn primary' : 'btn';
+  document.getElementById('tabScript').className = tab === 'script' ? 'btn primary' : 'btn';
+  if (tab === 'stage') setTimeout(resizeTouchCanvas, 30);
+}
+function openToolsModal() { openModal('toolsModal'); }
+function openShutdownModal() { openModal('shutdownModal'); }
+function confirmShutdown() {
+  closeModal('shutdownModal');
+  sendCmd('shutdown_pc');
+  showBanner('已通知讲台电脑关闭大屏并安全退出');
+}
+
+renderScript();
+updateTimerUI();
+setTimeout(resizeTouchCanvas, 50);
+connectWS();
+</script>
+</body>
+</html>

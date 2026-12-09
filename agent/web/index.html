@@ -155,12 +155,17 @@ html, body {
 }
 #toast.show { opacity: 1; }
 
-#pairModal {
+#pairModal, #remoteModal {
   position: fixed; inset: 0; z-index: 45; display: none;
   align-items: center; justify-content: center;
   background: rgba(0, 0, 0, 0.82); backdrop-filter: blur(12px);
 }
-#pairModal.open { display: flex; }
+#pairModal.open, #remoteModal.open { display: flex; }
+.qr-wrap {
+  display: inline-flex; padding: 14px; border-radius: 14px;
+  background: #FFFFFF; margin: 4px 0 16px 0;
+}
+#remoteQrCanvas { display: block; width: 204px; height: 204px; image-rendering: pixelated; }
 .pair-card {
   width: 420px; max-width: calc(100vw - 32px); padding: 34px 28px;
   border-radius: 16px; background: #08080A; border: 1px solid #24242B;
@@ -200,6 +205,20 @@ html, body {
   <div class="wait-key" id="waitKey">--</div>
   <div class="wait-actions">
     <button class="wait-btn" onclick="openPairModal()">绑定 / 重新绑定平板</button>
+    <button class="wait-btn" onclick="openRemoteModal()">iPhone / iPad 网页遥控</button>
+  </div>
+</div>
+
+<div id="remoteModal" onclick="if(event.target===this)closeRemoteModal()">
+  <div class="pair-card">
+    <div class="pair-title">WEB REMOTE · ZERO INSTALL</div>
+    <div class="qr-wrap"><canvas id="remoteQrCanvas" width="204" height="204"></canvas></div>
+    <div class="pair-sub">iPhone / iPad / 任意手机相机或微信扫一扫，零安装直接控制 HTML 课件、看讲稿、激光笔与 U 盘视频</div>
+    <div class="pair-key" id="remoteUrlLabel">--</div>
+    <div class="pair-actions">
+      <button class="btn" id="switchRemoteIpBtn" onclick="switchRemoteIp()" style="display:none">切换网卡 IP</button>
+      <button class="btn" onclick="closeRemoteModal()">关闭</button>
+    </div>
   </div>
 </div>
 
@@ -977,6 +996,226 @@ async function refreshPairCode() {
 
 function closePairModal() {
   document.getElementById('pairModal').classList.remove('open');
+  const rm = document.getElementById('remoteModal');
+  if (rm) rm.classList.remove('open');
+}
+
+// ---- 零依赖本地离线 QR Code 编码器（Byte Mode · ECC-L，支持 Version 1~10，断网 0ms 出图） ----
+const QRGen = (() => {
+  const GF_EXP = new Uint8Array(512), GF_LOG = new Uint8Array(256);
+  let x = 1;
+  for (let i = 0; i < 255; i++) { GF_EXP[i] = x; GF_LOG[x] = i; x <<= 1; if (x & 256) x ^= 285; }
+  for (let i = 255; i < 512; i++) GF_EXP[i] = GF_EXP[i - 255];
+  const gfMul = (a, b) => (a === 0 || b === 0) ? 0 : GF_EXP[GF_LOG[a] + GF_LOG[b]];
+  const rsGen = (deg) => {
+    let p = [1];
+    for (let i = 0; i < deg; i++) {
+      const q = new Array(p.length + 1).fill(0);
+      for (let j = 0; j < p.length; j++) { q[j] ^= p[j]; q[j + 1] ^= gfMul(p[j], GF_EXP[i]); }
+      p = q;
+    }
+    return p;
+  };
+  const rsEnc = (data, ecLen) => {
+    const gen = rsGen(ecLen), buf = new Uint8Array(data.length + ecLen);
+    buf.set(data);
+    for (let i = 0; i < data.length; i++) {
+      const coef = buf[i];
+      if (coef !== 0) for (let j = 1; j < gen.length; j++) buf[i + j] ^= gfMul(gen[j], coef);
+    }
+    return buf.slice(data.length);
+  };
+  // [ver, totalDataCW, ecPerBlock, blocksG1, dataPerG1, blocksG2, dataPerG2, alignPos]
+  const VSPEC = [
+    null,
+    [1, 19, 7, 1, 19, 0, 0, []],
+    [2, 34, 10, 1, 34, 0, 0, [6, 18]],
+    [3, 55, 15, 1, 55, 0, 0, [6, 22]],
+    [4, 80, 20, 1, 80, 0, 0, [6, 26]],
+    [5, 108, 26, 1, 108, 0, 0, [6, 30]],
+    [6, 136, 18, 2, 68, 0, 0, [6, 34]],
+    [7, 156, 20, 2, 78, 0, 0, [6, 22, 38]],
+    [8, 194, 24, 2, 97, 0, 0, [6, 24, 42]],
+    [9, 232, 30, 2, 116, 0, 0, [6, 26, 46]],
+    [10, 274, 18, 2, 68, 2, 69, [6, 28, 50]],
+  ];
+  const FORMAT_L_M0 = 0x77C4; // ECC-L (01) + Mask 0 (000) BCH(15,5) masked with 101010000010010
+  const VER_INFO = { 7: 0x07C94, 8: 0x085BC, 9: 0x09A99, 10: 0x0A4D3 };
+
+  function encode(text) {
+    const bytes = new TextEncoder().encode(text);
+    let sp = null;
+    for (let v = 1; v <= 10; v++) {
+      const cap = VSPEC[v][1] - (v <= 9 ? 2 : 3);
+      if (bytes.length <= cap) { sp = VSPEC[v]; break; }
+    }
+    if (!sp) throw new Error('URL too long for QR');
+    const [ver, totalData, ecLen, b1, d1, b2, d2, aligns] = sp;
+    const size = ver * 4 + 17;
+
+    const bits = [];
+    const pushBits = (val, n) => { for (let i = n - 1; i >= 0; i--) bits.push((val >> i) & 1); };
+    pushBits(0b0100, 4); // Byte mode
+    pushBits(bytes.length, ver <= 9 ? 8 : 16);
+    for (const b of bytes) pushBits(b, 8);
+    const maxBits = totalData * 8;
+    for (let i = 0; i < 4 && bits.length < maxBits; i++) bits.push(0);
+    while (bits.length % 8 !== 0) bits.push(0);
+    const pads = [0xEC, 0x11];
+    for (let pi = 0; bits.length < maxBits; pi ^= 1) pushBits(pads[pi], 8);
+
+    const dataCW = new Uint8Array(totalData);
+    for (let i = 0; i < totalData; i++) {
+      let v = 0;
+      for (let b = 0; b < 8; b++) v = (v << 1) | bits[i * 8 + b];
+      dataCW[i] = v;
+    }
+
+    const blocks = [], ecs = [];
+    let off = 0;
+    for (let i = 0; i < b1; i++) { const bl = dataCW.slice(off, off + d1); off += d1; blocks.push(bl); ecs.push(rsEnc(bl, ecLen)); }
+    for (let i = 0; i < b2; i++) { const bl = dataCW.slice(off, off + d2); off += d2; blocks.push(bl); ecs.push(rsEnc(bl, ecLen)); }
+    const finalBits = [];
+    const maxD = Math.max(d1, d2);
+    for (let i = 0; i < maxD; i++) for (const bl of blocks) if (i < bl.length) for (let b = 7; b >= 0; b--) finalBits.push((bl[i] >> b) & 1);
+    for (let i = 0; i < ecLen; i++) for (const ec of ecs) for (let b = 7; b >= 0; b--) finalBits.push((ec[i] >> b) & 1);
+
+    const mod = Array.from({ length: size }, () => new Int8Array(size));
+    const isFunc = Array.from({ length: size }, () => new Uint8Array(size));
+    const setF = (r, c, v) => { if (r >= 0 && r < size && c >= 0 && c < size) { mod[r][c] = v ? 1 : 0; isFunc[r][c] = 1; } };
+    const drawFinder = (tr, tc) => {
+      for (let dr = -1; dr <= 7; dr++) for (let dc = -1; dc <= 7; dc++) {
+        const inside = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6;
+        const dark = inside && (dr === 0 || dr === 6 || dc === 0 || dc === 6 || (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4));
+        setF(tr + dr, tc + dc, dark);
+      }
+    };
+    drawFinder(0, 0); drawFinder(0, size - 7); drawFinder(size - 7, 0);
+    for (let i = 8; i < size - 8; i++) { setF(6, i, i % 2 === 0); setF(i, 6, i % 2 === 0); }
+    for (const r of aligns) for (const c of aligns) {
+      if ((r === 6 && c === 6) || (r === 6 && c === size - 7) || (r === size - 7 && c === 6)) continue;
+      for (let dr = -2; dr <= 2; dr++) for (let dc = -2; dc <= 2; dc++) {
+        setF(r + dr, c + dc, Math.max(Math.abs(dr), Math.abs(dc)) !== 1);
+      }
+    }
+    setF(size - 8, 8, 1);
+    for (let i = 0; i < 9; i++) { if (i !== 6) { isFunc[8][i] = 1; isFunc[i][8] = 1; } }
+    for (let i = 0; i < 8; i++) { isFunc[8][size - 1 - i] = 1; isFunc[size - 1 - i][8] = 1; }
+    if (VER_INFO[ver]) {
+      const vi = VER_INFO[ver];
+      for (let i = 0; i < 18; i++) {
+        const bit = (vi >> i) & 1;
+        setF(Math.floor(i / 3), size - 11 + (i % 3), bit);
+        setF(size - 11 + (i % 3), Math.floor(i / 3), bit);
+      }
+    }
+
+    let bi = 0, dir = -1;
+    for (let col = size - 1; col > 0; col -= 2) {
+      if (col === 6) col--;
+      for (let i = 0; i < size; i++) {
+        const r = dir === -1 ? (size - 1 - i) : i;
+        for (let dc = 0; dc < 2; dc++) {
+          const c = col - dc;
+          if (isFunc[r][c]) continue;
+          const bit = bi < finalBits.length ? finalBits[bi++] : 0;
+          mod[r][c] = ((r + c) % 2 === 0) ? (bit ^ 1) : bit; // Mask 0
+        }
+      }
+      dir = -dir;
+    }
+
+    const fmt = FORMAT_L_M0;
+    const f1 = [[8,0],[8,1],[8,2],[8,3],[8,4],[8,5],[8,7],[8,8],[7,8],[5,8],[4,8],[3,8],[2,8],[1,8],[0,8]];
+    const f2 = [[size-1,8],[size-2,8],[size-3,8],[size-4,8],[size-5,8],[size-6,8],[size-7,8],[8,size-8],[8,size-7],[8,size-6],[8,size-5],[8,size-4],[8,size-3],[8,size-2],[8,size-1]];
+    for (let i = 0; i < 15; i++) {
+      const bit = (fmt >> (14 - i)) & 1;
+      mod[f1[i][0]][f1[i][1]] = bit;
+      mod[f2[i][0]][f2[i][1]] = bit;
+    }
+    return { size, mod };
+  }
+
+  function drawToCanvas(canvas, text) {
+    const { size, mod } = encode(text);
+    const quiet = 2;
+    const total = size + quiet * 2;
+    const scale = Math.max(4, Math.floor(204 / total));
+    const px = total * scale;
+    canvas.width = px;
+    canvas.height = px;
+    canvas.style.width = '204px';
+    canvas.style.height = '204px';
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, px, px);
+    ctx.fillStyle = '#000000';
+    for (let r = 0; r < size; r++) {
+      for (let c = 0; c < size; c++) {
+        if (mod[r][c]) ctx.fillRect((c + quiet) * scale, (r + quiet) * scale, scale, scale);
+      }
+    }
+  }
+  return { drawToCanvas };
+})();
+
+let remoteUrls = [];
+let remoteUrlIdx = 0;
+
+async function openRemoteModal() {
+  document.getElementById('remoteModal').classList.add('open');
+  document.getElementById('remoteUrlLabel').textContent = '正在获取本机地址...';
+  try {
+    const res = await fetch('/api/remote/info');
+    if (!res.ok) throw new Error('仅支持在本机大屏窗口打开扫码');
+    const d = await res.json();
+    remoteUrls = [];
+    const ips = Array.isArray(d.ips) ? d.ips : [];
+    for (const ip of ips) {
+      if (ip) remoteUrls.push({
+        label: 'http://' + ip + ':' + d.port + '/remote',
+        full: 'http://' + ip + ':' + d.port + '/remote?token=' + encodeURIComponent(d.token || TOKEN)
+      });
+    }
+    if (d.tunnel_url) {
+      remoteUrls.push({
+        label: d.tunnel_url + '/remote (跨网)',
+        full: d.tunnel_url + '/remote?token=' + encodeURIComponent(d.token || TOKEN)
+      });
+    }
+    if (remoteUrls.length === 0) {
+      remoteUrls.push({
+        label: location.origin + '/remote',
+        full: location.origin + '/remote?token=' + encodeURIComponent(d.token || TOKEN)
+      });
+    }
+    remoteUrlIdx = 0;
+    document.getElementById('switchRemoteIpBtn').style.display = remoteUrls.length > 1 ? 'inline-block' : 'none';
+    renderCurrentRemoteQr();
+  } catch (e) {
+    document.getElementById('remoteUrlLabel').textContent = e.message || '获取失败';
+  }
+}
+
+function renderCurrentRemoteQr() {
+  const item = remoteUrls[remoteUrlIdx];
+  if (!item) return;
+  document.getElementById('remoteUrlLabel').textContent = item.label;
+  try {
+    QRGen.drawToCanvas(document.getElementById('remoteQrCanvas'), item.full);
+  } catch (e) {
+    document.getElementById('remoteUrlLabel').textContent = item.full;
+  }
+}
+
+function switchRemoteIp() {
+  if (remoteUrls.length <= 1) return;
+  remoteUrlIdx = (remoteUrlIdx + 1) % remoteUrls.length;
+  renderCurrentRemoteQr();
+}
+
+function closeRemoteModal() {
+  document.getElementById('remoteModal').classList.remove('open');
 }
 
 async function resetUsbKey() {
