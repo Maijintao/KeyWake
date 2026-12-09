@@ -66,6 +66,53 @@ public class ScreenCastService extends Service {
         void onStageDisplayChanged(Display display, int width, int height);
     }
 
+    public interface UsbVideoListener {
+        void onVideoList(String dir, JSONArray videos);
+        void onVideoState(JSONObject state);
+    }
+
+    private static volatile UsbVideoListener sUsbVideoListener = null;
+    private static volatile JSONObject sLastVideoState = null;
+
+    public static void setUsbVideoListener(UsbVideoListener listener) {
+        sUsbVideoListener = listener;
+        JSONObject cached = sLastVideoState;
+        if (listener != null && cached != null) {
+            new Handler(Looper.getMainLooper()).post(() -> {
+                if (sUsbVideoListener == listener) listener.onVideoState(cached);
+            });
+        }
+    }
+
+    /** 通过现有 WS 通道向电脑请求 U 盘 videos/ 目录视频列表（穿透防火墙 100% 可用） */
+    public static void requestUsbVideoList() {
+        ScreenCastService svc = sInstance;
+        if (svc == null) return;
+        WsClient c = svc.wsClient;
+        if (c == null || !c.isConnected() || !sHandshakeOk) return;
+        new Thread(() -> {
+            try {
+                c.sendText("{\"type\":\"usb_video_list\"}");
+            } catch (Exception ignored) {}
+        }).start();
+    }
+
+    /** 通过现有 WS 通道向电脑大屏下发 U 盘视频播放/暂停/跳转/静音/倍速/关闭指令 */
+    public static void sendUsbVideoCmd(String cmd, JSONObject extras) {
+        ScreenCastService svc = sInstance;
+        if (svc == null) return;
+        WsClient c = svc.wsClient;
+        if (c == null || !c.isConnected() || !sHandshakeOk) return;
+        new Thread(() -> {
+            try {
+                JSONObject obj = extras != null ? new JSONObject(extras.toString()) : new JSONObject();
+                obj.put("type", "remote_cmd");
+                obj.put("cmd", cmd);
+                c.sendText(obj.toString());
+            } catch (Exception ignored) {}
+        }).start();
+    }
+
     private static volatile ScreenCastService sInstance = null;
     private static volatile boolean sStageMode = false;
     private static volatile StageDisplayListener sStageListener = null;
@@ -904,6 +951,20 @@ public class ScreenCastService extends Service {
                                 sRemoteScale = obj.optInt("scale", sRemoteScale);
                                 sRemoteCrop = obj.optBoolean("crop", sRemoteCrop);
                                 broadcastUiRefresh();
+                            } else if ("usb_video_list".equals(type)) {
+                                String dir = obj.optString("dir", "");
+                                JSONArray arr = obj.optJSONArray("videos");
+                                JSONArray safeArr = arr != null ? arr : new JSONArray();
+                                UsbVideoListener l = sUsbVideoListener;
+                                if (l != null) {
+                                    mainHandler.post(() -> l.onVideoList(dir, safeArr));
+                                }
+                            } else if ("usb_video_state".equals(type)) {
+                                sLastVideoState = obj;
+                                UsbVideoListener l = sUsbVideoListener;
+                                if (l != null) {
+                                    mainHandler.post(() -> l.onVideoState(obj));
+                                }
                             }
                         } catch (Exception ignored) {
                         }

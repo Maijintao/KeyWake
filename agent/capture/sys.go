@@ -35,6 +35,7 @@ func OpenBrowser(url string) {
 					"--user-data-dir="+profileDir,
 					"--app="+url,
 					"--start-fullscreen",
+					"--autoplay-policy=no-user-gesture-required",
 					"--no-first-run",
 					"--no-default-browser-check",
 					"--disable-infobars").Start(); err == nil {
@@ -52,6 +53,7 @@ func OpenBrowser(url string) {
 				"--user-data-dir="+profileDir,
 				"--app="+url,
 				"--start-fullscreen",
+				"--autoplay-policy=no-user-gesture-required",
 				"--no-first-run",
 				"--no-default-browser-check").Run(); err == nil {
 				return
@@ -62,6 +64,7 @@ func OpenBrowser(url string) {
 				"--user-data-dir="+profileDir,
 				"--app="+url,
 				"--start-fullscreen",
+				"--autoplay-policy=no-user-gesture-required",
 				"--no-first-run",
 				"--no-default-browser-check").Run(); err == nil {
 				return

@@ -286,8 +286,9 @@ public class MainActivity extends Activity {
         rowLp.topMargin = dp(8);
         card.addView(subRow, rowLp);
 
+        subRow.addView(makeGridBtn("U 盘视频", v -> UsbVideoDialog.show(this)), weightLp(0, 4));
         sendFileBtn = makeGridBtn("甩文件", v -> openFilePickerForUpload());
-        subRow.addView(sendFileBtn, weightLp(0, 4));
+        subRow.addView(sendFileBtn, weightLp(4, 4));
         qualityBtn = makeGridBtn("画质 · 2K", v -> {
             int next = (ScreenCastService.getQualityTier() + 1) % 3;
             ScreenCastService.setQualityTier(next);

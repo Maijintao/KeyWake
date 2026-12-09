@@ -21,6 +21,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -235,6 +236,47 @@ func main() {
 	if usbRoot == "" {
 		usbRoot = exeDir
 	}
+	// 定位与 KeyWake-Win.bat / KeyWake-Mac.command 同级的 videos/ 目录（若不存在则自动创建）
+	keyDir := filepath.Dir(keyPath)
+	appDir := keyDir
+	if strings.EqualFold(filepath.Base(keyDir), "bin") {
+		appDir = filepath.Dir(keyDir)
+	}
+	videosDir := filepath.Join(appDir, "videos")
+	_ = os.MkdirAll(videosDir, 0755)
+
+	isVideoExt := func(name string) bool {
+		ext := strings.ToLower(filepath.Ext(name))
+		return ext == ".mp4" || ext == ".mov" || ext == ".webm" || ext == ".m4v" || ext == ".mkv"
+	}
+	listUsbVideos := func() []map[string]any {
+		entries, err := os.ReadDir(videosDir)
+		out := make([]map[string]any, 0)
+		if err != nil {
+			return out
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			n := e.Name()
+			if strings.HasPrefix(n, ".") || strings.HasPrefix(n, "._") || !isVideoExt(n) {
+				continue
+			}
+			info, err := e.Info()
+			if err != nil {
+				continue
+			}
+			out = append(out, map[string]any{
+				"name": n,
+				"size": info.Size(),
+			})
+		}
+		sort.Slice(out, func(i, j int) bool {
+			return strings.ToLower(out[i]["name"].(string)) < strings.ToLower(out[j]["name"].(string))
+		})
+		return out
+	}
 
 	cfg, created, err := identity.LoadOrCreate(keyPath)
 	if err != nil {
@@ -442,6 +484,13 @@ func main() {
 							hub.broadcastViewerText(openNotice)
 							log.Printf("[KeyWake] 收到 Pad 演讲者原生 HTML 课件（%d KB, rev=%d），已交由电脑浏览器满血直渲！", len(htmlStr)/1024, rev)
 						}
+					} else if typ == "usb_video_list" {
+						resp, _ := json.Marshal(map[string]any{
+							"type":   "usb_video_list",
+							"dir":    videosDir,
+							"videos": listUsbVideos(),
+						})
+						_ = conn.WriteFrame(ws.OpText, resp)
 					} else if typ == "remote_cmd" {
 						cmdStr, _ := msg["cmd"].(string)
 						if cmdStr == "fullscreen" {
@@ -550,6 +599,23 @@ func main() {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = w.Write(raw)
+	}))
+
+	// U 盘 videos/ 目录本地视频流式播放接口（原生支持 HTTP Range 206 分片，4K 60fps 秒开与任意拖进度）
+	mux.HandleFunc("/api/usb/video", auth(func(w http.ResponseWriter, r *http.Request) {
+		name := strings.TrimSpace(r.URL.Query().Get("name"))
+		if name == "" || strings.ContainsAny(name, `/\`) || strings.Contains(name, "..") || !isVideoExt(name) {
+			http.Error(w, "invalid video name", http.StatusBadRequest)
+			return
+		}
+		fullPath := filepath.Join(videosDir, name)
+		st, err := os.Stat(fullPath)
+		if err != nil || st.IsDir() {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		http.ServeFile(w, r, fullPath)
 	}))
 
 	// 仅允许本机大屏页面访问的 6 位数字码认主配对服务（纯局域网 UDP 19734 + 跨网加密云信令双通道，5 分钟有效）
@@ -763,7 +829,7 @@ func main() {
 				txt := string(payload)
 				if strings.Contains(txt, "req_keyframe") {
 					hub.requestPadKeyframe()
-				} else if strings.Contains(txt, "display_state") {
+				} else if strings.Contains(txt, "display_state") || strings.Contains(txt, "usb_video_state") {
 					hub.sendPadText(payload)
 				}
 			}

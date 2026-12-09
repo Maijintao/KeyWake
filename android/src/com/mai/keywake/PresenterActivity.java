@@ -245,6 +245,8 @@ public class PresenterActivity extends Activity {
         modeStatusPill.setBackground(surfaceBg(0xFF0E0E12, 0xFF27272E, 10));
         topBar.addView(modeStatusPill, marginLp(0, 0, 8, 0));
 
+        topBar.addView(makeSmallBtn("U 盘视频", false, v -> UsbVideoDialog.show(this)), marginLp(0, 0, 8, 0));
+
         timerBtn = makeSmallBtn("00:00", false, v -> toggleTimer());
         timerBtn.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         timerBtn.setOnLongClickListener(v -> {

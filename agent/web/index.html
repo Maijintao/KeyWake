@@ -40,6 +40,16 @@ html, body {
   border: none; background: #000; z-index: 16; display: none;
 }
 #htmlStage.active { display: block; }
+#videoStage {
+  position: fixed; inset: 0; width: 100vw; height: 100vh;
+  background: #000000; z-index: 19; display: none;
+  align-items: center; justify-content: center;
+}
+#videoStage.active { display: flex; }
+#usbVideoEl {
+  width: 100vw; height: 100vh; object-fit: contain; background: #000000;
+  outline: none;
+}
 #standbyCurtain {
   position: fixed; inset: 0; z-index: 14; display: flex;
   align-items: center; justify-content: center; background: #000000;
@@ -169,6 +179,7 @@ html, body {
 </div>
 <div id="standbyCurtain"><div class="standby-text">WAITING FOR SIGNAL</div></div>
 <iframe id="htmlStage" sandbox="allow-scripts allow-same-origin allow-forms allow-popups"></iframe>
+<div id="videoStage"><video id="usbVideoEl" playsinline preload="auto"></video></div>
 <div id="laserDot"></div>
 
 <div id="waiting">
@@ -585,12 +596,134 @@ function handleRemoteCmd(msg) {
     updateLaserDot(msg.x, msg.y);
   } else if (cmd === 'standby') {
     setStandbyCurtain(!!msg.active);
+  } else if (cmd === 'video_open') {
+    openUsbVideo(msg.name || '');
+  } else if (cmd === 'video_play') {
+    controlUsbVideo('play', msg);
+  } else if (cmd === 'video_pause') {
+    controlUsbVideo('pause', msg);
+  } else if (cmd === 'video_toggle') {
+    controlUsbVideo('toggle', msg);
+  } else if (cmd === 'video_seek') {
+    controlUsbVideo('seek', msg);
+  } else if (cmd === 'video_seek_rel') {
+    controlUsbVideo('seek_rel', msg);
+  } else if (cmd === 'video_mute') {
+    controlUsbVideo('mute', msg);
+  } else if (cmd === 'video_rate') {
+    controlUsbVideo('rate', msg);
+  } else if (cmd === 'video_close') {
+    closeUsbVideo();
+  } else if (cmd === 'video_status') {
+    reportUsbVideoState(true);
   }
 }
 
 const htmlStageEl = document.getElementById('htmlStage');
+const videoStageEl = document.getElementById('videoStage');
+const usbVideoEl = document.getElementById('usbVideoEl');
 const laserDotEl = document.getElementById('laserDot');
 const standbyCurtainEl = document.getElementById('standbyCurtain');
+
+let currentUsbVideoName = '';
+let lastVideoReportAt = 0;
+
+function reportUsbVideoState(force) {
+  const now = Date.now();
+  if (!force && now - lastVideoReportAt < 380) return;
+  lastVideoReportAt = now;
+  if (!ws || ws.readyState !== 1) return;
+  const active = videoStageEl && videoStageEl.classList.contains('active');
+  const dur = (usbVideoEl && isFinite(usbVideoEl.duration)) ? usbVideoEl.duration : 0;
+  const cur = (usbVideoEl && isFinite(usbVideoEl.currentTime)) ? usbVideoEl.currentTime : 0;
+  try {
+    ws.send(JSON.stringify({
+      type: 'usb_video_state',
+      active: !!active,
+      name: active ? currentUsbVideoName : '',
+      playing: !!(active && usbVideoEl && !usbVideoEl.paused && !usbVideoEl.ended),
+      currentTime: cur,
+      duration: dur,
+      muted: !!(usbVideoEl && usbVideoEl.muted),
+      rate: (usbVideoEl && usbVideoEl.playbackRate) ? usbVideoEl.playbackRate : 1.0
+    }));
+  } catch (e) {}
+}
+
+function openUsbVideo(name) {
+  if (!name || !videoStageEl || !usbVideoEl) return;
+  currentUsbVideoName = name;
+  waitingEl.classList.add('hidden');
+  videoStageEl.classList.add('active');
+  usbVideoEl.muted = false;
+  usbVideoEl.playbackRate = 1.0;
+  usbVideoEl.src = '/api/usb/video?name=' + encodeURIComponent(name)
+    + '&token=' + encodeURIComponent(TOKEN) + '&t=' + Date.now();
+  usbVideoEl.load();
+  const p = usbVideoEl.play();
+  if (p && typeof p.catch === 'function') {
+    p.catch(() => {
+      // 若浏览器处于手动打开模式限制有声自动播放，自动静音兜底确保画面先秒播
+      usbVideoEl.muted = true;
+      usbVideoEl.play().catch(() => {});
+      reportUsbVideoState(true);
+    });
+  }
+  reportUsbVideoState(true);
+}
+
+function controlUsbVideo(action, msg) {
+  if (!usbVideoEl || !videoStageEl || !videoStageEl.classList.contains('active')) {
+    reportUsbVideoState(true);
+    return;
+  }
+  if (action === 'play') {
+    usbVideoEl.play().catch(() => {});
+  } else if (action === 'pause') {
+    usbVideoEl.pause();
+  } else if (action === 'toggle') {
+    if (usbVideoEl.paused || usbVideoEl.ended) {
+      if (usbVideoEl.ended) usbVideoEl.currentTime = 0;
+      usbVideoEl.play().catch(() => {});
+    } else {
+      usbVideoEl.pause();
+    }
+  } else if (action === 'seek') {
+    const t = Number(msg.time);
+    if (isFinite(t) && isFinite(usbVideoEl.duration)) {
+      usbVideoEl.currentTime = Math.max(0, Math.min(usbVideoEl.duration, t));
+    }
+  } else if (action === 'seek_rel') {
+    const d = Number(msg.delta || 0);
+    if (isFinite(d) && isFinite(usbVideoEl.duration)) {
+      usbVideoEl.currentTime = Math.max(0, Math.min(usbVideoEl.duration, (usbVideoEl.currentTime || 0) + d));
+    }
+  } else if (action === 'mute') {
+    if (typeof msg.muted === 'boolean') usbVideoEl.muted = msg.muted;
+    else usbVideoEl.muted = !usbVideoEl.muted;
+  } else if (action === 'rate') {
+    const r = Number(msg.rate || 1.0);
+    if (isFinite(r) && r >= 0.5 && r <= 3.0) usbVideoEl.playbackRate = r;
+  }
+  reportUsbVideoState(true);
+}
+
+function closeUsbVideo() {
+  if (!videoStageEl || !usbVideoEl) return;
+  try { usbVideoEl.pause(); } catch (e) {}
+  usbVideoEl.removeAttribute('src');
+  try { usbVideoEl.load(); } catch (e) {}
+  currentUsbVideoName = '';
+  videoStageEl.classList.remove('active');
+  reportUsbVideoState(true);
+}
+
+if (usbVideoEl) {
+  ['play', 'pause', 'ended', 'loadedmetadata', 'ratechange', 'volumechange', 'seeked'].forEach(ev => {
+    usbVideoEl.addEventListener(ev, () => reportUsbVideoState(true));
+  });
+  usbVideoEl.addEventListener('timeupdate', () => reportUsbVideoState(false));
+}
 
 function setStandbyCurtain(active) {
   if (!standbyCurtainEl) return;
