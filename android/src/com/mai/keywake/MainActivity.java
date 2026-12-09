@@ -61,7 +61,7 @@ public class MainActivity extends Activity {
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private TextView keyIdText, statusText, inlineBanner;
-    private Button mainCastBtn, openAppBtn, presenterBtn, unbindBtn, sendFileBtn, qualityBtn;
+    private Button mainCastBtn, openAppBtn, presenterBtn, guardBtn, unbindBtn, sendFileBtn, qualityBtn;
     private Button remoteFsBtn, remoteScaleBtn, remoteSharpBtn, remoteSyncBtn;
     private LinearLayout remotePanel, hostListContainer;
     private long lastSeenBannerSeq = 0L;
@@ -179,6 +179,23 @@ public class MainActivity extends Activity {
         tag.setLetterSpacing(0.18f);
         tag.setTypeface(Typeface.MONOSPACE);
         keyHeadRow.addView(tag, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        guardBtn = new Button(this);
+        guardBtn.setText("防露底 · 关");
+        guardBtn.setAllCaps(false);
+        guardBtn.setTextSize(11f);
+        guardBtn.setTextColor(0xFFA1A1AA);
+        guardBtn.setBackground(makeSurface(0xFF141418, 0xFF27272E, 8));
+        guardBtn.setPadding(dp(10), dp(5), dp(10), dp(5));
+        guardBtn.setMinHeight(0);
+        guardBtn.setMinimumHeight(0);
+        guardBtn.setMinWidth(0);
+        guardBtn.setMinimumWidth(0);
+        guardBtn.setOnClickListener(v -> showPrivacyGuardDialog());
+        LinearLayout.LayoutParams guardLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        guardLp.rightMargin = dp(8);
+        keyHeadRow.addView(guardBtn, guardLp);
 
         unbindBtn = new Button(this);
         unbindBtn.setText("删除配对");
@@ -644,6 +661,15 @@ public class MainActivity extends Activity {
         if (unbindBtn != null) {
             unbindBtn.setVisibility(id.isValid() ? View.VISIBLE : View.GONE);
         }
+        if (guardBtn != null) {
+            boolean guardOn = PrivacyGuardService.isEnabled(this);
+            guardBtn.setText(guardOn ? "防露底 · 开" : "防露底 · 关");
+            guardBtn.setTextColor(guardOn ? 0xFF09090B : 0xFFA1A1AA);
+            guardBtn.setBackground(makeSurface(
+                    guardOn ? 0xFFFAFAFA : 0xFF141418,
+                    guardOn ? 0xFFFAFAFA : 0xFF27272E,
+                    8));
+        }
 
         boolean live = ScreenCastService.isRunning() && ScreenCastService.isHandshakeOk();
         if (qualityBtn != null) {
@@ -942,6 +968,59 @@ public class MainActivity extends Activity {
             showEditKeyDialog();
         });
         altRow.addView(manualLink);
+
+        dlg.show();
+    }
+
+    /** 自绘剧场风「切窗防露底」说明与引导浮层 */
+    private void showPrivacyGuardDialog() {
+        boolean enabled = PrivacyGuardService.isEnabled(this);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+
+        TextView kicker = new TextView(this);
+        kicker.setText("PRIVACY GUARD");
+        kicker.setTextColor(0xFF71717A);
+        kicker.setTextSize(10.5f);
+        kicker.setLetterSpacing(0.2f);
+        kicker.setTypeface(Typeface.MONOSPACE);
+        box.addView(kicker);
+
+        TextView title = new TextView(this);
+        title.setText(enabled ? "切窗防露底已开启" : "开启切窗防露底");
+        title.setTextColor(0xFFFAFAFA);
+        title.setTextSize(19f);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        title.setPadding(0, dp(6), 0, dp(8));
+        box.addView(title);
+
+        TextView desc = new TextView(this);
+        desc.setText(enabled
+                ? "投屏期间，每当你底部上划进入多任务界面、退回桌面或下拉通知栏，电脑大屏会自动切入 WAITING FOR SIGNAL 隐私黑屏；点进目标应用后自动恢复。"
+                : "开启后，投屏期间无论在哪个应用里底部上划切换多任务或回到桌面，电脑大屏都会 5ms 自动切入隐私黑屏，切进目标应用后自动恢复。\n\n请在系统「无障碍 → 已下载的应用」中找到「KeyWake 切窗防露底」并打开（纯本地监测，不读取任何屏幕文字）。");
+        desc.setTextColor(0xFF8E8E93);
+        desc.setTextSize(12.5f);
+        desc.setLineSpacing(dp(4), 1f);
+        box.addView(desc);
+
+        Dialog dlg = createCustomDarkDialog(box);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        rLp.topMargin = dp(20);
+        box.addView(btnRow, rLp);
+
+        btnRow.addView(makeHeroBtn("关闭", false, v -> dlg.dismiss()), weightLp(0, 5));
+        btnRow.addView(makeHeroBtn(enabled ? "管理设置" : "前往开启", true, v -> {
+            dlg.dismiss();
+            try {
+                startActivity(new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS));
+            } catch (Exception e) {
+                showInlineBanner("无法打开无障碍设置，请手动前往系统设置开启", true);
+            }
+        }), weightLp(5, 0));
 
         dlg.show();
     }

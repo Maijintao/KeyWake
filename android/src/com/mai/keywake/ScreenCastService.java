@@ -119,6 +119,8 @@ public class ScreenCastService extends Service {
     private static volatile StageDisplayListener sStageListener = null;
     private static volatile boolean sRemoteCrop = false;
     private static volatile boolean sMainUiVisible = false;
+    private static volatile boolean sPrivacyGuardActive = false;
+    private static volatile boolean sLastSentStandby = false;
 
     public static final int QUALITY_3K = 0;   // 原生 3K (2520x1680 / 18Mbps / 60fps)
     public static final int QUALITY_2K = 1;   // 2K 丝滑 (1920x1280 / 12Mbps / 60fps)
@@ -518,21 +520,35 @@ public class ScreenCastService extends Service {
     public static boolean isStageMode() { return sStageMode; }
 
     /**
-     * 控制台隐私遮罩联动：
-     * - 当平板停留在 KeyWake 主控页时（visible=true 且未在副屏演讲者模式），通知电脑大屏切为黑底白字 WAITING FOR SIGNAL 遮挡主控界面；
-     * - 当用户退出主页（切回桌面 / 打开其他 App / 进入演讲者模式）时立即解除遮罩！
+     * 控制台与切窗防露底隐私遮罩联动：
+     * - 当平板停留在 KeyWake 主控页，或无障碍服务探测到上划多任务视图/返回桌面时（且未在演讲者模式），
+     *   5ms 内通知电脑大屏切为黑底白字 WAITING FOR SIGNAL 遮挡；
+     * - 切入目标展示 App 或进入演讲者模式时立即解除遮罩。
      */
     public static void setMainUiVisible(boolean visible) {
         sMainUiVisible = visible;
+        syncStandbyState(false);
+    }
+
+    public static void setPrivacyGuardActive(boolean active) {
+        if (sPrivacyGuardActive == active) return;
+        sPrivacyGuardActive = active;
+        syncStandbyState(false);
+    }
+
+    private static void syncStandbyState(boolean force) {
         ScreenCastService svc = sInstance;
         if (svc == null || !sRunning || !sHandshakeOk) return;
-        boolean shouldMask = visible && !sStageMode;
+        boolean shouldMask = !sStageMode && (sMainUiVisible || sPrivacyGuardActive);
+        if (!force && shouldMask == sLastSentStandby) return;
+        sLastSentStandby = shouldMask;
         svc.sendStandbyCmdInternal(shouldMask);
     }
 
     private void sendStandbyCmdInternal(boolean active) {
         WsClient c = wsClient;
         if (c == null || !c.isConnected() || !sHandshakeOk) return;
+        sLastSentStandby = active;
         new Thread(() -> {
             try {
                 c.sendText("{\"type\":\"remote_cmd\",\"cmd\":\"standby\",\"active\":" + active + "}");

@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="privacy_guard_desc">仅用于在投屏期间监测上划多任务卡片界面或返回系统桌面，5ms 内自动将讲台电脑大屏切入 WAITING FOR SIGNAL 隐私黑屏；不读取任何屏幕文字，不联网。</string>
+</resources>
