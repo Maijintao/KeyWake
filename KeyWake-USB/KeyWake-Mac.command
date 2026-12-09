@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# 标记专属终端标题，结束投屏正常退出时仅精准关闭本终端窗口，绝不误关用户其他终端
+printf '\033]0;KeyWake-Stage-Terminal\007'
+
 # 自动清理残留的旧 KeyWake 与临时隧道进程
 pkill -f "/tmp/keywake\." 2>/dev/null || true
 sleep 0.15
@@ -31,3 +34,5 @@ if [ -f "$SRC_CF" ]; then
 else
   "$TMP_DIR/keywake" -key "$KEY_FILE" -usb "$USB_ROOT"
 fi
+# 正常退出（含平板远程结束投屏）时自动关闭本 Terminal 窗口
+osascript -e 'tell application "Terminal" to close (every window whose name contains "KeyWake-Stage-Terminal")' >/dev/null 2>&1 || true

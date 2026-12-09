@@ -619,6 +619,10 @@ function handleRemoteCmd(msg) {
   } else if (cmd === 'pair_done') {
     closePairModal();
     setStandbyCurtain(true);
+  } else if (cmd === 'shutdown') {
+    try { closeUsbVideo(); } catch (e) {}
+    try { closeNativeHtmlStage(); } catch (e) {}
+    try { window.close(); } catch (e) {}
   }
 }
 

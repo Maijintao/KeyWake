@@ -76,6 +76,19 @@ func OpenBrowser(url string) {
 	_ = exec.Command("xdg-open", url).Start()
 }
 
+// CloseStageBrowser 按专属临时 Profile 精准关闭 KeyWake 大屏窗口，绝不误伤用户原本打开的浏览器。
+func CloseStageBrowser() {
+	if runtime.GOOS == "windows" {
+		cmd := exec.Command("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
+			"Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*keywake_stage_profile*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }")
+		_ = cmd.Run()
+		return
+	}
+	if runtime.GOOS == "darwin" {
+		_ = exec.Command("pkill", "-f", "keywake_stage_profile").Run()
+	}
+}
+
 // ToggleFullscreen 通过系统级快捷键切换当前讲台大屏窗口的全屏状态（绕开浏览器非手势限制）。
 func ToggleFullscreen() {
 	if runtime.GOOS == "windows" {

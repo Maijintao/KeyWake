@@ -219,7 +219,7 @@ public class MainActivity extends Activity {
         mainCastBtn = makeHeroBtn("开始投屏", true, v -> {
             if (ScreenCastService.isRunning()) {
                 Intent stop = new Intent(this, ScreenCastService.class);
-                stop.setAction(ScreenCastService.ACTION_STOP);
+                stop.setAction(ScreenCastService.ACTION_STOP_AND_SHUTDOWN);
                 startService(stop);
             } else {
                 BeaconListener.DiscoveredHost latest = BeaconListener.getLatestHost();

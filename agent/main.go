@@ -367,12 +367,20 @@ func main() {
 	if hostName == "" {
 		hostName = "KeyWake-PC"
 	}
+	tok := cfg.SessionToken()
+	localURL := fmt.Sprintf("http://127.0.0.1:%d/?token=%s", cfg.Port, tok)
+	var shuttingDown atomic.Bool
 
 	// 统一 Pad 会话处理引擎（同时服务于正向 /ws/ingest 与 Windows 主动出站反连平板通道！）
 	handlePadSession := func(conn *ws.Conn, remoteDesc string) {
 		defer conn.Close()
 		hub.setPad(conn)
 		defer hub.clearPad(conn)
+
+		// 若中途大屏窗口被手动关闭但后台仍在运行，平板再次连上时自动重新拉起全屏大屏
+		if !*noBrowser && !shuttingDown.Load() && hub.viewerCount() == 0 {
+			go capture.OpenBrowser(localURL)
+		}
 
 		welcome, _ := json.Marshal(map[string]any{
 			"type":       "welcome",
@@ -496,6 +504,18 @@ func main() {
 						cmdStr, _ := msg["cmd"].(string)
 						if cmdStr == "fullscreen" {
 							go capture.ToggleFullscreen()
+						} else if cmdStr == "shutdown_pc" {
+							if shuttingDown.CompareAndSwap(false, true) {
+								log.Printf("[KeyWake] 收到 Pad 结束投屏指令，正在自动关闭大屏窗口并退出电脑端...")
+								hub.broadcastViewerText([]byte(`{"type":"remote_cmd","cmd":"shutdown"}`))
+								go func() {
+									time.Sleep(220 * time.Millisecond)
+									capture.CloseStageBrowser()
+									time.Sleep(180 * time.Millisecond)
+									stop()
+								}()
+							}
+							continue
 						}
 						hub.broadcastViewerText(payload)
 					}
@@ -505,7 +525,6 @@ func main() {
 	}
 
 	// 4. 启动反向出站内网直连监听（穿透 Windows 公用网络入站防火墙，0 设置跑满 10ms 局域网 2K/3K 60FPS！）
-	tok := cfg.SessionToken()
 	go discovery.StartReverseListener(ctx, cfg, sessionID, func(req discovery.ReverseDialRequest) {
 		if req.Purpose == "probe" {
 			log.Printf("[KeyWake] 收到 Pad 反向内网预检请求 -> 正在主动出站探测 %v:%d", req.PadIPs, req.PadPort)
@@ -863,7 +882,6 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	localURL := fmt.Sprintf("http://127.0.0.1:%d/?token=%s", cfg.Port, tok)
 	printBanner(cfg, keyPath, created, localURL)
 
 	if !*noBrowser {

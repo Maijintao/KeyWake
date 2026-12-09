@@ -55,6 +55,7 @@ public class ScreenCastService extends Service {
 
     public static final String ACTION_START = "com.mai.keywake.CAST_START";
     public static final String ACTION_STOP = "com.mai.keywake.CAST_STOP";
+    public static final String ACTION_STOP_AND_SHUTDOWN = "com.mai.keywake.CAST_STOP_SHUTDOWN";
     public static final String ACTION_SWITCH_PROJECTION = "com.mai.keywake.SWITCH_PROJECTION";
     public static final String ACTION_CONNECT_HOST = "com.mai.keywake.CONNECT_HOST";
     public static final String ACTION_SWITCH_QUALITY = "com.mai.keywake.SWITCH_QUALITY";
@@ -708,6 +709,22 @@ public class ScreenCastService extends Service {
         String act = intent.getAction();
         if (ACTION_STOP.equals(act)) {
             stopAllAndFinish("已手动停止本次演讲投屏");
+            return START_NOT_STICKY;
+        }
+        if (ACTION_STOP_AND_SHUTDOWN.equals(act)) {
+            WsClient c = wsClient;
+            if (c != null && c.isConnected() && sHandshakeOk) {
+                new Thread(() -> {
+                    try {
+                        c.sendText("{\"type\":\"remote_cmd\",\"cmd\":\"shutdown_pc\"}");
+                        Thread.sleep(180);
+                    } catch (Exception ignored) {
+                    }
+                    mainHandler.post(() -> stopAllAndFinish("已结束投屏并关闭电脑端"));
+                }, "KeyWake-ShutdownPc").start();
+            } else {
+                stopAllAndFinish("已手动停止本次演讲投屏");
+            }
             return START_NOT_STICKY;
         }
         if (ACTION_SWITCH_QUALITY.equals(act)) {
