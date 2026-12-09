@@ -102,10 +102,10 @@ html, body {
 .wait-btn:hover {
   background: #FFFFFF; color: #000000; border-color: #FFFFFF;
 }
-.wait-footer {
-  position: absolute; bottom: 26px; left: 50%; transform: translateX(-50%);
+.wait-repo {
+  margin-top: 14px;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11px; letter-spacing: 0.16em; color: rgba(255, 255, 255, 0.28);
+  font-size: 14px; font-weight: 500; letter-spacing: 0.14em; color: #FFFFFF;
   user-select: none; white-space: nowrap;
 }
 
@@ -195,12 +195,12 @@ html, body {
 
 <div id="waiting">
   <h1 class="wait-title">KEYWAKE</h1>
+  <div class="wait-repo">github.com/Maijintao/KeyWake</div>
   <div class="wait-divider"></div>
   <div class="wait-key" id="waitKey">--</div>
   <div class="wait-actions">
     <button class="wait-btn" onclick="openPairModal()">绑定 / 重新绑定平板</button>
   </div>
-  <div class="wait-footer">github.com/Maijintao/KeyWake</div>
 </div>
 
 <div id="pairModal" onclick="if(event.target===this)closePairModal()">
